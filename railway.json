@@ -1,0 +1,1 @@
+{"$schema":"https://railway.com/railway.schema.json","build":{"buildCommand":"bash scripts/railway-build.sh","builder":"NIXPACKS"},"deploy":{"healthcheckPath":"/health","healthcheckTimeout":60,"restartPolicyMaxRetries":3,"restartPolicyType":"ON_FAILURE","startCommand":"bash scripts/railway-start.sh"}}

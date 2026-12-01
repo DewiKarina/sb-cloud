@@ -1,0 +1,35 @@
+# SB Cloud — .gitignore
+# Data runtime & secrets TIDAK ikut git. File contoh (.env.example) tetap ikut.
+
+# Data backend (SQLite, cache, Pages, objek, D1, Durable Objects, sertifikat)
+backend/data/
+data/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+data/cache/
+
+# Dependensi npm (di-install ulang saat build: scripts/railway-build.sh)
+node_modules/
+
+# Secrets & env lokal (nilai asli TIDAK PERNAH di-commit)
+.env
+.env.local
+.env.*.local
+!.env.example
+
+# Sertifikat & kunci privat
+*.pem
+*.key
+*.crt
+*.p12
+*.pfx
+backend/data/certs/
+
+# Log & file sementara
+*.log
+/tmp/
+.DS_Store

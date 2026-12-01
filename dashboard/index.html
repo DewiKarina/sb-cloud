@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>SB Cloud — Dashboard</title>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<div id="app">
+  <aside id="sidebar">
+    <div class="brand"><span class="brand-mark">SB</span><span class="brand-name">SB Cloud</span><button id="sidebarClose" class="icon-btn only-mobile" aria-label="Tutup menu">&times;</button></div>
+    <div class="zone-picker">
+      <label for="zoneSelect">Zona aktif</label>
+      <select id="zoneSelect"><option value="">— pilih zona —</option></select>
+      <button id="zoneAddBtn" class="btn btn-ghost btn-sm" type="button">+ Tambah zona</button>
+    </div>
+    <nav id="nav">
+      <a href="#/" data-route="">Overview</a>
+      <a href="#/dns" data-route="dns">DNS</a>
+      <a href="#/ssl" data-route="ssl">SSL/TLS</a>
+      <a href="#/security" data-route="security">Security</a>
+      <a href="#/caching" data-route="caching">Caching</a>
+      <a href="#/rules" data-route="rules">Rules</a>
+      <a href="#/analytics" data-route="analytics">Analytics</a>
+      <a href="#/edges" data-route="edges">Multi-Region Edge</a>
+      <a href="#/routing" data-route="routing">Smart Routing</a>
+      <a href="#/domains" data-route="domains">Domain Management</a>
+      <a href="#/workers" data-route="workers">Workers</a>
+      <a href="#/pages" data-route="pages">Pages</a>
+      <a href="#/storage" data-route="storage">Storage</a>
+      <a href="#/data" data-route="data">KV &amp; D1</a>
+      <a href="#/queues" data-route="queues">Queues &amp; Durable Objects</a>
+      <a href="#/lb" data-route="lb">Load Balancing</a>
+      <a href="#/waiting-room" data-route="waiting-room">Waiting Room</a>
+      <a href="#/spectrum" data-route="spectrum">Spectrum / TCP Proxy</a>
+      <a href="#/access" data-route="access">Zero Trust</a>
+      <a href="#/email" data-route="email">Email Routing</a>
+      <a href="#/settings" data-route="settings">Settings</a>
+    </nav>
+    <div class="sidebar-foot">
+      <div id="userBox" class="user-box"></div>
+      <button id="logoutBtn" class="btn btn-ghost btn-sm" type="button">Keluar</button>
+    </div>
+  </aside>
+  <div class="main-wrap">
+    <header class="topbar">
+      <button id="menuBtn" class="icon-btn only-mobile" aria-label="Buka menu">&#9776;</button>
+      <h1 id="pageTitle">Overview</h1>
+      <span id="healthBadge" class="health-badge" title="Status API">API: memeriksa…</span>
+    </header>
+    <main id="view"><div class="loading">Memuat…</div></main>
+    <footer class="app-foot">SB Cloud — single-region edge · storage S3-compatible lokal · Managed Ruleset (ModSecurity CRS)</footer>
+  </div>
+</div>
+<div id="modalRoot"></div>
+<div id="toastRoot"></div>
+<script src="app.js"></script>
+</body>
+</html>
