@@ -203,7 +203,12 @@ module.exports = (router) => {
     try {
       const cfg = smtp.smtpConfig();
       const fwdRaw = rewriteForForward(raw, recipient, resolved.destination);
-      await smtp.deliverRaw(cfg, sender || cfg.from, [resolved.destination], fwdRaw);
+      // Envelope sender is the relay's own address (cfg.from, SRS-style),
+      // NOT the original sender: relays such as Mailgun reject foreign
+      // envelope senders, and the destination would fail SPF for the
+      // original sender's domain. The original sender stays in the
+      // From: header (and in logForward) so the recipient still sees it.
+      await smtp.deliverRaw(cfg, cfg.from, [resolved.destination], fwdRaw);
       logForward(resolved.zone_id, sender, recipient, resolved.destination, 'forwarded', null);
       return ok(res, { forwarded: true, to: recipient, destination: resolved.destination, via: resolved.via });
     } catch (e) {

@@ -111,7 +111,12 @@ function handleConnection(socket) {
           }
           try {
             const fwdRaw = rewriteForForward(raw, rcpt, resolved.destination);
-            await deliverRaw(cfg, mailFrom, [resolved.destination], fwdRaw);
+            // Envelope sender is the relay's own address (cfg.from, SRS-style),
+            // NOT the original sender: relays such as Mailgun reject foreign
+            // envelope senders, and the destination would fail SPF for the
+            // original sender's domain. The original sender stays in the
+            // From: header (and in logForward) so the recipient still sees it.
+            await deliverRaw(cfg, cfg.from, [resolved.destination], fwdRaw);
             logForward(resolved.zone_id, mailFrom, rcpt, resolved.destination, 'forwarded', null);
             okCount++;
           } catch (e) {

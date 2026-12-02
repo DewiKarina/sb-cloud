@@ -27,6 +27,9 @@
    (g) Destinasi default env INBOUND_DEFAULT_DESTINATION meneruskan alamat
        acak saat tidak ada route maupun wildcard; (c) di atas sudah
        membuktikan tanpa default apa pun, penerima tak dikenal ditolak.
+   (h) Envelope sender (MAIL FROM) saat meneruskan adalah SMTP_FROM
+       (alamat relay, gaya SRS), bukan pengirim asli — supaya relay
+       (mis. Mailgun) menerima pesan dan SPF lolos di tujuan.
    Tanpa dependensi npm. Jalankan dari root repo: node test/email-inbound.js
    Keluar 0 bila semua lolos, 1 bila ada yang gagal. */
 'use strict';
@@ -177,6 +180,7 @@ async function killAll() {
     let captured = readCapture();
     check('(a) relay menerima 1 pesan ke dest@tempmail.local', captured.length === 1 && captured[0].rcpt_to.includes('dest@tempmail.local'), 'captured=' + captured.length);
     check('(a) pesan diteruskan verbatim + stempel X-SB-Forwarded-For', captured.length === 1 && captured[0].data.includes('X-SB-Forwarded-For: halo@sbmedia.my.id') && captured[0].data.includes('Halo, ini isi tes webhook.'), captured.length ? captured[0].data.slice(0, 160) : 'tidak ada pesan');
+    check('(a) envelope sender (MAIL FROM) adalah alamat relay SMTP_FROM, bukan pengirim asli', captured.length === 1 && captured[0].mail_from === 'relay@test.local', captured.length ? 'mail_from=' + captured[0].mail_from : 'tidak ada pesan');
     const fwd1 = await req(base1, 'GET', '/api/email/forwards', { headers: auth });
     const rows1 = (fwd1.json && fwd1.json.data && fwd1.json.data.forwards) || [];
     check("(a) email_forwards mencatat 'forwarded'", rows1.some((r) => r.to_addr === 'halo@sbmedia.my.id' && r.status === 'forwarded' && r.destination === 'dest@tempmail.local'), 'rows=' + rows1.length);
