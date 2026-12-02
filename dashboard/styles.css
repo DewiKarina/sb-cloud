@@ -119,6 +119,10 @@ label{display:block;font-size:13px;font-weight:600;margin:10px 0 4px}
 .toggle-row:last-child{border-bottom:0}
 .toggle-row .desc{color:var(--muted);font-size:12px}
 pre.code{background:#111827;color:#e5e7eb;padding:12px;border-radius:8px;overflow-x:auto;font-size:12px}
+.tech-details{margin-top:10px}
+.tech-details summary{cursor:pointer;color:var(--muted);font-size:12px}
+.tech-details summary:hover{color:var(--ink)}
+.tech-details pre.code{margin-top:8px}
 .bar-chart{display:flex;align-items:flex-end;gap:4px;height:160px;padding:8px 0}
 .bar-chart .bar{flex:1;background:var(--accent);border-radius:3px 3px 0 0;min-height:2px;position:relative}
 .bar-chart .bar:hover{opacity:.8}

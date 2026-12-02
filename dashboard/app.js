@@ -175,6 +175,108 @@ function crudTable(columns, rows, rowHtml){
 
 /* ---- helpers data ---- */
 function asList(d){ if(Array.isArray(d)) return d; if(d && typeof d==='object'){ for(var k in d){ if(Array.isArray(d[k])) return d[k]; } } return []; }
+/* ---- Penyajian hasil API ala Cloudflare: jangan pernah menampilkan JSON
+   mentah ke pengguna. Data diformat jadi badge/tabel; JSON mentah hanya
+   boleh ada di dalam <details> yang tertutup (untuk debugging). ---- */
+function detailsHtml(title, obj){
+  return '<details class="tech-details"><summary>'+esc(title)+'</summary><pre class="code">'+esc(JSON.stringify(obj,null,2))+'</pre></details>';
+}
+function shortJson(v, max){
+  var s = (typeof v === 'string') ? v : JSON.stringify(v);
+  if(s === undefined) return '';
+  return s.length > (max||300) ? s.slice(0, max||300) + '…' : s;
+}
+function kvTableHtml(pairs){
+  var rows = pairs.filter(function(p){ return p[1] !== undefined && p[1] !== null && p[1] !== ''; });
+  if(!rows.length) return '<div class="empty">Belum ada data.</div>';
+  return '<table><tbody>'+rows.map(function(p){ return '<tr><td class="small" style="width:180px;color:var(--muted)">'+esc(p[0])+'</td><td>'+p[1]+'</td></tr>'; }).join('')+'</tbody></table>';
+}
+var DNS_TYPE_NAMES = {1:'A', 2:'NS', 5:'CNAME', 6:'SOA', 12:'PTR', 15:'MX', 16:'TXT', 28:'AAAA', 33:'SRV', 257:'CAA', 65:'HTTPS', 255:'ANY'};
+function dnsTypeName(t){ if(t === undefined || t === null || t === '') return '—'; return DNS_TYPE_NAMES[t] || String(t); }
+/* Hasil dns-check (GET /api/zones/:id/dns-check): {name, type, status,
+   answer:[{name, type (angka), TTL, data}], authority, resolver}.
+   status 0 = NOERROR (jawaban ditemukan). */
+function dnsCheckHtml(c){
+  if(!c || typeof c !== 'object') return '<div class="empty">Belum ada hasil cek DNS.</div>';
+  var answers = asList(c.answer || c.answers || []);
+  var ok = Number(c.status) === 0;
+  var head = '<p><span class="badge '+(ok?'green':'red')+'">'+(ok?'OK':'Status '+esc(c.status))+'</span> <strong>'+esc(c.name||'')+'</strong> <span class="muted">· '+esc(c.type||'A')+'</span></p>';
+  var body = answers.length
+    ? '<table><thead><tr><th>Type</th><th>Name</th><th>TTL</th><th>Content</th></tr></thead><tbody>'+answers.map(function(a){
+        return '<tr><td><span class="badge blue">'+esc(dnsTypeName(a.type))+'</span></td><td>'+esc(a.name||'')+'</td><td>'+esc(a.TTL||a.ttl||'—')+'</td><td>'+esc(a.data||'')+'</td></tr>';
+      }).join('')+'</tbody></table>'
+    : '<div class="empty">Tidak ada jawaban untuk '+esc(c.name||'')+' ('+esc(c.type||'A')+'). Periksa kembali nama dan tipe record-nya.</div>';
+  var foot = c.resolver ? '<p class="muted small">Resolver: '+esc(c.resolver)+'</p>' : '';
+  return head + body + foot + detailsHtml('Detail teknis', c);
+}
+/* Status sertifikat (GET /api/zones/:id/ssl/status): {zone, status:
+   no_certificate|active|error, issuer, expiry, auto_renew, source,
+   last_error, last_issued, acme_directory, note}. */
+function sslCertHtml(cert){
+  var st = cert.status || 'unknown';
+  var badge = st === 'active' ? '<span class="badge green">Aktif</span>'
+    : st === 'no_certificate' ? '<span class="badge gray">Belum ada sertifikat</span>'
+    : '<span class="badge red">'+esc(st)+'</span>';
+  var rows = [
+    ['Status', badge],
+    ['Issuer', cert.issuer ? esc(cert.issuer) : undefined],
+    ['Berlaku sampai', cert.expiry ? esc(fmtDate(cert.expiry)) : undefined],
+    ['Sumber', cert.source ? esc(cert.source) : undefined],
+    ['Auto-renew', cert.auto_renew === undefined ? undefined : (cert.auto_renew ? 'Aktif' : 'Mati')],
+    ['Terakhir diterbitkan', cert.last_issued ? esc(fmtDate(cert.last_issued)) : undefined],
+    ['Error terakhir', cert.last_error ? esc(cert.last_error) : undefined],
+  ];
+  var note = cert.note ? '<p class="muted small">'+esc(cert.note)+'</p>' : '';
+  var dir = cert.acme_directory ? '<p class="muted small">ACME directory: '+esc(cert.acme_directory)+'</p>' : '';
+  return kvTableHtml(rows) + note + dir + detailsHtml('Detail teknis', cert);
+}
+/* Status SMTP (GET /api/email/status): {configured, host, port, secure,
+   user, from, dkim_configured, dkim_domain, dkim_selector,
+   inbound_smtp_port, inbound_smtp, how_to_configure, note}. */
+function emailStatusHtml(s){
+  var head = '<p><span class="badge '+(s.configured ? 'green' : 'gray')+'">'+(s.configured ? 'Terkonfigurasi' : 'Belum terkonfigurasi')+'</span></p>';
+  var rows = [
+    ['Host SMTP', s.host ? esc(s.host) : undefined],
+    ['Port', (s.port !== undefined && s.port !== null) ? esc(s.port) + (s.secure ? ' (TLS)' : '') : undefined],
+    ['User', s.user ? esc(s.user) : undefined],
+    ['From', s.from ? esc(s.from) : undefined],
+    ['DKIM', s.dkim_configured ? ('Aktif' + (s.dkim_domain ? ' — ' + esc(s.dkim_domain) + (s.dkim_selector ? ' (' + esc(s.dkim_selector) + ')' : '') : '')) : 'Mati'],
+    ['Inbound SMTP', s.inbound_smtp ? esc(s.inbound_smtp) : undefined],
+  ];
+  var note = s.note ? '<p class="muted small">'+esc(s.note)+'</p>' : '';
+  var howto = s.how_to_configure ? '<details class="tech-details"><summary>Cara konfigurasi SMTP</summary><p class="muted small">'+esc(s.how_to_configure)+'</p></details>' : '';
+  return head + kvTableHtml(rows) + note + howto + detailsHtml('Detail teknis', s);
+}
+/* Hasil Durable Object (GET/POST /api/do/:class/:id): GET tanpa key
+   mengembalikan {object:{class,id}, state:{k:v}}; POST mengembalikan
+   {key, value}; GET ?key= mengembalikan {key, value}. */
+function doResultHtml(r){
+  if(!r || typeof r !== 'object') return '<div class="empty">Tidak ada hasil.</div>';
+  if(r.state && typeof r.state === 'object'){
+    var keys = Object.keys(r.state);
+    if(!keys.length) return '<div class="empty">State actor masih kosong.</div>';
+    return '<table><thead><tr><th>Key</th><th>Value</th></tr></thead><tbody>'+keys.map(function(k){
+      return '<tr><td>'+esc(k)+'</td><td>'+esc(shortJson(r.state[k], 300))+'</td></tr>';
+    }).join('')+'</tbody></table>' + detailsHtml('Detail teknis', r);
+  }
+  if(r.key !== undefined) return kvTableHtml([['Key', esc(r.key)], ['Value', esc(shortJson(r.value, 300))]]) + detailsHtml('Detail teknis', r);
+  if(r.deleted) return '<div class="alert success">State actor dihapus.</div>';
+  return detailsHtml('Detail teknis', r);
+}
+/* Hasil test worker (POST /api/workers/:id/test): {result:{status,
+   headers, body}} — body adalah isi respons worker, bukan JSON dump. */
+function workerTestHtml(r){
+  var res = (r && r.result) || r || {};
+  var status = res.status;
+  var badge = (status >= 200 && status < 300) ? '<span class="badge green">HTTP '+esc(status)+'</span>'
+    : (status ? '<span class="badge red">HTTP '+esc(status)+'</span>' : '');
+  var body = res.body;
+  var bodyHtml = (body === undefined || body === null || body === '')
+    ? '<div class="empty">Worker tidak mengembalikan body.</div>'
+    : '<pre class="code">'+esc(typeof body === 'string' ? body : JSON.stringify(body, null, 2))+'</pre>';
+  var head = res.headers ? detailsHtml('Headers respons', res.headers) : '';
+  return '<p>'+badge+'</p>' + bodyHtml + head + detailsHtml('Detail teknis', r);
+}
 /* Daftar file deployment: API mengembalikan array [{path,...}] — tapi bisa juga
    string JSON (deployment lama). Jangan JSON.parse buta pada array: hasilnya throw
    dan kolom file jadi kosong. */
@@ -321,9 +423,9 @@ async function renderDNS(){
   try { chk = await api(zpath('/dns-check')); } catch(e){ chkErr = apiErr(e); }
   var zone = activeZone() || {};
   view.innerHTML =
-    '<div class="card"><h2>Zona: '+esc(zone.domain||zone.name||'')+'</h2><p class="muted small">Origin: '+esc((zone.origin_host||'')+(zone.origin_port?':'+zone.origin_port:''))+' · SSL: '+esc(zone.ssl_mode||'')+' · Plan: '+esc(zone.plan_id||zone.plan||'free')+'</p><p class="muted small">Server DNS otoritatif (dns-server.js) menjawab record di bawah ini dari database lewat UDP/TCP port 53 — di Railway port 53 tidak terekspos, jadi jalankan dns-server.js di VPS bila butuh DNS otoritatif publik. Catatan: di VM sandbox tertentu kirim UDP loopback diblokir (send EPERM) sehingga dig UDP timeout — itu batasan sandbox, bukan bug server: TCP terbukti jalan (dig +tcp), logika encode/decode diuji langsung (test/dns-unit.js), dan pemeriksaan DNS tetap bisa lewat dns-check (DoH, dns.google). SB Cloud tidak menyediakan nameserver publik: jangan delegasikan NS domain ke SB Cloud; arahkan record A/CNAME di registrar Anda ke IP edge/origin SB Cloud.</p>'+
+    '<div class="card"><h2>Zona: '+esc(zone.domain||zone.name||'')+'</h2><p class="muted small">Origin: '+esc((zone.origin_host||'')+(zone.origin_port?':'+zone.origin_port:''))+' · SSL: '+esc(zone.ssl_mode||'')+' · Plan: '+esc(zone.plan_id||zone.plan||'free')+'</p><p class="muted small">Record di bawah ini dilayani server DNS otoritatif SB Cloud dari database. SB Cloud tidak menyediakan nameserver publik: arahkan record A/CNAME domain Anda di registrar ke IP edge/origin SB Cloud.</p><details class="tech-details"><summary>Catatan teknis</summary><p class="muted small">Server DNS otoritatif (dns-server.js) menjawab record lewat UDP/TCP port 53 — di Railway port 53 tidak terekspos, jadi jalankan dns-server.js di VPS bila butuh DNS otoritatif publik. Catatan: di VM sandbox tertentu kirim UDP loopback diblokir (send EPERM) sehingga dig UDP timeout — itu batasan sandbox, bukan bug server: TCP terbukti jalan (dig +tcp), logika encode/decode diuji langsung (test/dns-unit.js), dan pemeriksaan DNS tetap bisa lewat dns-check (DoH, dns.google).</p></details>'+
     '<div class="toolbar"><button class="btn" id="dnsAdd">+ Tambah record</button><button class="btn btn-secondary" id="dnsCheck">Cek DNS saat ini</button><button class="btn btn-secondary" id="dnsTestOrigin">Test origin</button></div>'+
-    '<div id="dnsCheckBox">'+(chk ? '<pre class="code">'+esc(JSON.stringify(chk,null,2))+'</pre>' : (chkErr ? '<div class="alert error">Cek DNS: '+esc(chkErr)+'</div>' : ''))+'</div></div>'+
+    '<div id="dnsCheckBox">'+(chk ? dnsCheckHtml(chk) : (chkErr ? '<div class="alert error">Cek DNS: '+esc(chkErr)+'</div>' : ''))+'</div></div>'+
     '<div class="card"><h2>DNS Records</h2>' +
     crudTable(['Type','Name','Content','TTL','Proxy',''], recs, function(r){
       return '<td><span class="badge blue">'+esc(r.type)+'</span></td><td>'+esc(r.name)+'</td><td>'+esc(val(r,'content','value','target'))+'</td><td>'+esc(r.ttl||'auto')+'</td><td>'+(r.proxied?'<span class="badge green">Proxied</span>':'<span class="badge gray">DNS only</span>')+'</td>'+
@@ -331,11 +433,11 @@ async function renderDNS(){
     }) + '</div>';
   document.getElementById('dnsAdd').onclick = function(){ openDnsModal(null); };
   document.getElementById('dnsCheck').onclick = async function(){
-    try { var c = await api(zpath('/dns-check')); document.getElementById('dnsCheckBox').innerHTML = '<pre class="code">'+esc(JSON.stringify(c,null,2))+'</pre>'; toast('Cek DNS selesai','success'); }
+    try { var c = await api(zpath('/dns-check')); document.getElementById('dnsCheckBox').innerHTML = dnsCheckHtml(c); toast('Cek DNS selesai','success'); }
     catch(e){ toast(apiErr(e),'error'); }
   };
   document.getElementById('dnsTestOrigin').onclick = async function(){
-    try { var r = await api(zpath('/test-origin'), {method:'POST'}); toast('Origin: '+(r.status||r.ok?'terjangkau':'cek hasil')+' — '+JSON.stringify(r).slice(0,160),'success'); }
+    try { var r = await api(zpath('/test-origin'), {method:'POST'}); toast('Origin: '+(r.status||r.ok?'terjangkau':'cek hasil'),'success'); }
     catch(e){ toast(apiErr(e),'error'); }
   };
   view.querySelectorAll('[data-edit]').forEach(function(b){ b.onclick = function(){ var r = recs.find(function(x){ return String(x.id)===b.getAttribute('data-edit'); }); openDnsModal(r); }; });
@@ -381,7 +483,7 @@ async function renderSSL(){
     '<form id="sslForm"><div class="form-row">'+selectField('ssl_mode','Mode SSL', Object.keys(SSL_MODES).map(function(k){ return {value:k, label:(k==='Full Strict'?'Full (Strict)':k)}; }), mode)+'</div>'+
     '<p class="muted" id="sslDesc">'+esc(SSL_MODES[mode]||'')+'</p><button class="btn" type="submit">Simpan mode</button></form></div>'+
     '<div class="card"><h2>Sertifikat edge</h2><p class="muted">ACME (Let\'s Encrypt) sudah di-wire: tombol Issue menjalankan HTTP-01 lewat acme-client, tantangan dilayani server ini di /.well-known/acme-challenge/. Default-nya server STAGING Let\'s Encrypt — sertifikat staging TIDAK dipercaya browser; set ACME_DIRECTORY_URL ke production untuk sertifikat asli. Domain harus publik dan mengarah ke server ini; untuk domain non-publik Issue mengembalikan error jujur domain_not_public + panduan certbot manual. Sertifikat ACME diperpanjang otomatis bila kedaluwarsa &lt; 30 hari. Alternatif: upload sertifikat PEM manual di bawah, atau buat self-signed (dilabeli bukan Let\'s Encrypt). Status di bawah adalah apa adanya dari API.</p>'+
-    (cert ? '<pre class="code">'+esc(JSON.stringify(cert,null,2))+'</pre>' : '<div class="alert info">Status sertifikat: '+(certErr ? esc(certErr) : 'belum ada sertifikat untuk zona ini.')+'</div>')+
+    (cert ? sslCertHtml(cert) : '<div class="alert info">Status sertifikat: '+(certErr ? esc(certErr) : 'belum ada sertifikat untuk zona ini.')+'</div>')+
     '<div class="toolbar"><button class="btn" id="sslIssue">Issue Certificate</button> <button class="btn btn-secondary" id="sslRenew">Renew (ACME)</button> <button class="btn btn-secondary" id="sslSelfSigned">Buat self-signed (bukan Let\'s Encrypt)</button></div>'+
     '<h3>Upload sertifikat manual</h3><form id="sslUpload"><label>Sertifikat (PEM)<textarea name="cert" placeholder="-----BEGIN CERTIFICATE-----" required></textarea></label><label>Private key (PEM)<textarea name="key" placeholder="-----BEGIN PRIVATE KEY-----" required></textarea></label><button class="btn btn-secondary" type="submit">Upload sertifikat</button></form></div>';
   document.querySelector('#sslForm select').addEventListener('change', function(e){ document.getElementById('sslDesc').textContent = SSL_MODES[e.target.value]||''; });
@@ -391,15 +493,15 @@ async function renderSSL(){
     catch(err){ toast(apiErr(err),'error'); }
   });
   document.getElementById('sslIssue').onclick = async function(){
-    try { var r = await api(zpath('/ssl/issue'), {method:'POST', body:{}}); toast('Permintaan sertifikat dikirim: '+JSON.stringify(r).slice(0,160),'success'); render(); }
+    try { var r = await api(zpath('/ssl/issue'), {method:'POST', body:{}}); toast('Permintaan sertifikat dikirim.','success'); render(); }
     catch(e){ toast(apiErr(e),'error'); }
   };
   document.getElementById('sslRenew').onclick = async function(){
-    try { var r3 = await api(zpath('/ssl/renew'), {method:'POST', body:{}}); toast('Sertifikat diperbarui: '+JSON.stringify(r3).slice(0,160),'success'); render(); }
+    try { var r3 = await api(zpath('/ssl/renew'), {method:'POST', body:{}}); toast('Sertifikat diperbarui.','success'); render(); }
     catch(e){ toast(apiErr(e),'error'); }
   };
   document.getElementById('sslSelfSigned').onclick = async function(){
-    try { var r2 = await api(zpath('/ssl/self-signed'), {method:'POST', body:{}}); toast('Self-signed dibuat (90 hari, BUKAN Let\'s Encrypt — browser akan memberi peringatan): '+JSON.stringify(r2).slice(0,120),'success'); render(); }
+    try { var r2 = await api(zpath('/ssl/self-signed'), {method:'POST', body:{}}); toast('Self-signed dibuat (90 hari, BUKAN Let\'s Encrypt — browser akan memberi peringatan).','success'); render(); }
     catch(e){ toast(apiErr(e),'error'); }
   };
   document.getElementById('sslUpload').addEventListener('submit', async function(e){
@@ -588,7 +690,7 @@ function bindSecurity(body, tab){
     qa('[data-del]').forEach(function(x){ x.onclick = function(){ confirmAction('Hapus IP rule ini?', async function(){ try { await api(zpath('/ip-rules/'+x.getAttribute('data-del')), {method:'DELETE'}); toast('IP rule dihapus','success'); render(); } catch(e){ toast(apiErr(e),'error'); } }); }; });
   }
   if(tab==='ddos'){
-    var rr = q('#refreshRep'); if(rr) rr.onclick = async function(){ try { var r = await api(zpath('/ip-reputation/refresh'), {method:'POST', body:{}}); toast('IP reputation diperbarui: '+JSON.stringify(r).slice(0,120),'success'); render(); } catch(e){ toast(apiErr(e),'error'); } };
+    var rr = q('#refreshRep'); if(rr) rr.onclick = async function(){ try { var r = await api(zpath('/ip-reputation/refresh'), {method:'POST', body:{}}); toast('IP reputation diperbarui.','success'); render(); } catch(e){ toast(apiErr(e),'error'); } };
     var rd = q('#refreshDdos'); if(rd) rd.onclick = render;
   }
 }
@@ -621,7 +723,7 @@ async function renderCaching(){
     '<div class="grid cols4">'+statCard('Hit ratio', hitRatio===''?'0%':(Number(hitRatio)<=1?Math.round(Number(hitRatio)*100):Math.round(Number(hitRatio)))+'%', '')+statCard('Requests hit', fmtNum(hits), 'dari '+fmtNum(total)+' request')+statCard('Misses', fmtNum(misses), 'miss di L1 + L2')+statCard('Bandwidth hemat', fmtBytes(Number(val(s,'bytes_served_from_cache','bytes_saved','saved_bytes'))||0), '')+'</div>'+
     '<h3>Tiered Cache — L1 vs L2</h3><p class="muted">L1 = cache memory di edge node (paling cepat). L2 = cache disk regional — kalau L1 miss tapi L2 hit, origin tidak kena request. Kalau keduanya miss, request diteruskan ke origin.</p>'+
     '<div class="grid cols3">'+statCard('L1 hits (memory)', fmtNum(hitsL1), 'hit di edge node')+statCard('L2 hits (disk regional)', fmtNum(hitsL2), 'hit di disk regional')+statCard('L2 — entri di disk regional', fmtNum(Number(val(s,'cached_entries'))||0), 'entri tersimpan · '+fmtBytes(Number(val(s,'cached_bytes_disk'))||0))+'</div>'+
-    (stats ? '<pre class="code">'+esc(JSON.stringify(stats,null,2))+'</pre>' : '')+'</div>';
+    (stats ? detailsHtml('Detail teknis', stats) : '')+'</div>';
   document.getElementById('cacheForm').addEventListener('submit', async function(e){
     e.preventDefault(); var fd = new FormData(e.target);
     try { await api(zpath('/cache-settings'), {method:'PUT', body:{edge_ttl:fd.get('edge_ttl')?Number(fd.get('edge_ttl')):undefined, browser_ttl:fd.get('browser_ttl')?Number(fd.get('browser_ttl')):undefined, cache_level:fd.get('cache_level')||'standard'}}); toast('Pengaturan cache disimpan','success'); render(); }
@@ -631,12 +733,12 @@ async function renderCaching(){
     e.preventDefault();
     var urls = new FormData(e.target).get('urls').split('\n').map(function(x){ return x.trim(); }).filter(Boolean);
     if(!urls.length){ toast('Masukkan minimal satu URL','error'); return; }
-    try { var r = await api(zpath('/purge'), {method:'POST', body:{urls:urls}}); document.getElementById('purgeResult').innerHTML = '<div class="alert success">Purge selesai: '+esc(JSON.stringify(r))+'</div>'; }
+    try { var r = await api(zpath('/purge'), {method:'POST', body:{urls:urls}}); document.getElementById('purgeResult').innerHTML = '<div class="alert success">Purge selesai: '+fmtNum(Number(r.files_removed)||0)+' file dihapus dari cache.</div>'; }
     catch(err){ document.getElementById('purgeResult').innerHTML = '<div class="alert error">'+esc(apiErr(err))+'</div>'; }
   });
   document.getElementById('purgeAll').onclick = function(){
     confirmAction('Purge SEMUA cache zona ini? Semua konten harus diambil ulang dari origin.', async function(){
-      try { var r = await api(zpath('/purge'), {method:'POST', body:{everything:true}}); document.getElementById('purgeResult').innerHTML = '<div class="alert success">Purge everything selesai: '+esc(JSON.stringify(r))+'</div>'; toast('Cache dibersihkan','success'); }
+      try { var r = await api(zpath('/purge'), {method:'POST', body:{everything:true}}); document.getElementById('purgeResult').innerHTML = '<div class="alert success">Purge everything selesai: '+fmtNum(Number(r.files_removed)||0)+' file dihapus dari cache.</div>'; toast('Cache dibersihkan','success'); }
       catch(e){ toast(apiErr(e),'error'); }
     });
   };
@@ -729,7 +831,7 @@ async function renderAnalytics(){
     '<div class="card"><h2>Requests ('+range+')</h2><p class="muted small">Dihitung dari 100 log terakhir di API.</p>' + (points.some(function(p){ return p.value>0; }) ? lineChart(points) : '<div class="empty">Belum ada request pada rentang ini.</div>') + '</div>' +
     '<div class="grid cols2"><div class="card"><h2>Top Paths</h2>' + (topPaths.length ? '<table><thead><tr><th>Path</th><th>Requests</th></tr></thead><tbody>'+topPaths.map(function(p){ return '<tr><td>'+esc(p.path||p.url||'')+'</td><td>'+fmtNum(Number(p.requests||p.count)||0)+'</td></tr>'; }).join('')+'</tbody></table>' : '<div class="empty">Belum ada data.</div>') + '</div>' +
     '<div class="card"><h2>Top Countries</h2>' + (topCountries.length ? '<table><thead><tr><th>Negara</th><th>Requests</th></tr></thead><tbody>'+topCountries.map(function(p){ return '<tr><td>'+esc(p.country||p.code||'')+'</td><td>'+fmtNum(Number(p.requests||p.count)||0)+'</td></tr>'; }).join('')+'</tbody></table>' : '<div class="empty">Belum ada data.</div>') + '</div></div>' +
-    '<div class="card"><h2>Status Codes &amp; Origin Latency</h2><p>Status: '+esc(JSON.stringify(statusCodes))+'</p><p>Origin p50: <strong>'+esc(val(origin,'p50')||'0')+' ms</strong> · p95: <strong>'+esc(val(origin,'p95')||'0')+' ms</strong></p></div>' +
+    '<div class="card"><h2>Status Codes &amp; Origin Latency</h2><p>'+(Object.keys(statusCodes).length ? Object.keys(statusCodes).sort().map(function(code){ var n = Number(code); var cls = n>=500?'red':n>=400?'amber':n>=300?'blue':'green'; return '<span class="badge '+cls+'">'+esc(code)+' · '+fmtNum(Number(statusCodes[code])||0)+'</span>'; }).join(' ') : '<span class="muted">Belum ada data status.</span>')+'</p><p>Origin p50: <strong>'+esc(val(origin,'p50')||'0')+' ms</strong> · p95: <strong>'+esc(val(origin,'p95')||'0')+' ms</strong></p></div>' +
     '<div class="card"><h2>Log Explorer</h2><form id="logFilter" class="form-row"><label>Path<input name="path" value="'+esc(fPath)+'" placeholder="/blog"></label><label>Status<input name="status" value="'+esc(fStatus)+'" placeholder="200"></label><span><label>&nbsp;</label><button class="btn" type="submit">Filter</button></span></form>' +
     (logErr ? '<div class="alert error">Log: '+esc(logErr)+'</div>' : '') +
     (logs.length ? '<table><thead><tr><th>Waktu</th><th>Method</th><th>Path</th><th>Status</th><th>Cache</th><th>IP (hash)</th><th>Bot Score</th><th>Negara</th></tr></thead><tbody>' + logs.map(function(l){
@@ -782,16 +884,16 @@ async function openWorkerEditor(id){
   '<label>Kode (JavaScript)<textarea name="script" style="min-height:260px">'+esc(w.script||w.code||'')+'</textarea></label>'+
   '<label>Cron trigger (opsional, contoh: */15 * * * *)<input name="cron" value="'+esc(w.cron||w.cron_trigger||'')+'"></label>'+
   '<div class="toolbar"><button class="btn" type="submit">Deploy</button> <button class="btn btn-secondary" type="button" id="workerTest">Test worker</button></div><div id="testResult" style="margin-top:8px"></div></form></div>'+
-  '<div class="card"><h2>Bindings</h2><p class="muted">Ikat worker ke KV, D1, bucket, atau Queue yang sudah ada. Format: {"MY_KV": {"type":"kv","id":"..."}}.</p><form id="bindForm" class="form-row"><label>Jenis<select name="type"><option>kv</option><option>d1</option><option>r2</option><option>queue</option></select></label><label>Nama binding<input name="binding_name" placeholder="MY_KV"></label><label>ID target<input name="target_id" placeholder="id namespace / database / bucket / queue"></label><span><label>&nbsp;</label><button class="btn btn-secondary" type="submit">Tambah binding</button></span></form><div id="bindList" class="small"><pre class="code">'+esc(JSON.stringify(bindings,null,2))+'</pre></div></div>'+
+  '<div class="card"><h2>Bindings</h2><p class="muted">Ikat worker ke KV, D1, bucket, atau Queue yang sudah ada.</p><form id="bindForm" class="form-row"><label>Jenis<select name="type"><option>kv</option><option>d1</option><option>r2</option><option>queue</option></select></label><label>Nama binding<input name="binding_name" placeholder="MY_KV"></label><label>ID target<input name="target_id" placeholder="id namespace / database / bucket / queue"></label><span><label>&nbsp;</label><button class="btn btn-secondary" type="submit">Tambah binding</button></span></form><div id="bindList" class="small">'+(Object.keys(bindings).length ? '<table><thead><tr><th>Nama</th><th>Jenis</th><th>Target</th></tr></thead><tbody>'+Object.keys(bindings).map(function(k){ var b = bindings[k]||{}; return '<tr><td>'+esc(k)+'</td><td>'+esc(b.type||'')+'</td><td>'+esc(b.id||b.target||'')+'</td></tr>'; }).join('')+'</tbody></table>' : '<div class="empty">Belum ada binding.</div>')+'</div></div>'+
   '<div class="card"><h2>Versions</h2>'+(versions.length ? '<table><thead><tr><th>Versi</th><th>Waktu</th><th></th></tr></thead><tbody>'+versions.map(function(v){ return '<tr><td>'+esc(v.version||v.id)+'</td><td class="small">'+esc(fmtDate(v.created_at||v.timestamp))+'</td><td><button class="btn btn-secondary btn-sm" data-rb="'+esc(v.version||v.id)+'">Rollback</button></td></tr>'; }).join('')+'</tbody></table>' : '<div class="empty">Belum ada versi tersimpan.</div>')+'</div>'+
-  '<div class="card"><h2>Logs eksekusi</h2>'+(logs.length ? '<pre class="code">'+esc(logs.map(function(l){ return typeof l==='string'?l:JSON.stringify(l); }).join('\n'))+'</pre>' : '<div class="empty">Belum ada log eksekusi.</div>')+'</div>';
+  '<div class="card"><h2>Logs eksekusi</h2>'+(logs.length ? '<table><thead><tr><th>Waktu</th><th>Level</th><th>Pesan</th></tr></thead><tbody>'+logs.map(function(l){ if(typeof l === 'string') return '<tr><td class="small">—</td><td></td><td>'+esc(l)+'</td></tr>'; return '<tr><td class="small">'+esc(fmtDate(l.ts||l.timestamp||l.created_at))+'</td><td>'+(l.level ? '<span class="badge '+(l.level==='error'?'red':l.level==='warn'?'amber':'gray')+'">'+esc(l.level)+'</span>' : '')+'</td><td>'+esc(l.message||l.msg||shortJson(l, 300))+'</td></tr>'; }).join('')+'</tbody></table>' : '<div class="empty">Belum ada log eksekusi.</div>')+'</div>';
   document.getElementById('workerForm').addEventListener('submit', async function(e){
     e.preventDefault(); var fd = new FormData(e.target);
     try { await api('/api/workers/'+id, {method:'PUT', body:{routes:fd.get('routes').split('\n').map(function(x){ return x.trim(); }).filter(Boolean), script:fd.get('script'), cron:fd.get('cron')||null, cron_trigger:fd.get('cron')||null}}); toast('Worker di-deploy','success'); render(); }
     catch(err){ toast(apiErr(err),'error'); }
   });
   document.getElementById('workerTest').onclick = async function(){
-    try { var r = await api('/api/workers/'+id+'/test', {method:'POST', body:{}}); document.getElementById('testResult').innerHTML = '<pre class="code">'+esc(JSON.stringify(r,null,2))+'</pre>'; }
+    try { var r = await api('/api/workers/'+id+'/test', {method:'POST', body:{}}); document.getElementById('testResult').innerHTML = workerTestHtml(r); }
     catch(e){ document.getElementById('testResult').innerHTML = '<div class="alert error">'+esc(apiErr(e))+'</div>'; }
   };
   document.getElementById('bindForm').addEventListener('submit', async function(e){
@@ -963,7 +1065,7 @@ function bindData(body, tab){
         try {
           var r = await api('/api/d1/'+id+'/query', {method:'POST', body:{sql:new FormData(ev.target).get('sql')}});
           var rows = asList(r.rows||r);
-          document.getElementById('sqlResult').innerHTML = rows.length ? '<table><thead><tr>'+Object.keys(rows[0]).map(function(k){ return '<th>'+esc(k)+'</th>'; }).join('')+'</tr></thead><tbody>'+rows.map(function(row){ return '<tr>'+Object.keys(row).map(function(k){ return '<td>'+esc(row[k])+'</td>'; }).join('')+'</tr>'; }).join('')+'</tbody></table>' : '<pre class="code">'+esc(JSON.stringify(r,null,2))+'</pre>';
+          document.getElementById('sqlResult').innerHTML = rows.length ? '<table><thead><tr>'+Object.keys(rows[0]).map(function(k){ return '<th>'+esc(k)+'</th>'; }).join('')+'</tr></thead><tbody>'+rows.map(function(row){ return '<tr>'+Object.keys(row).map(function(k){ return '<td>'+esc(row[k])+'</td>'; }).join('')+'</tr>'; }).join('')+'</tbody></table>' : (r.changes !== undefined ? '<div class="alert success">Query berhasil — '+fmtNum(Number(r.changes)||0)+' baris berubah.'+(r.last_insert_rowid !== undefined && r.last_insert_rowid !== null ? ' ID baris terakhir: '+esc(r.last_insert_rowid)+'.' : '')+'</div>' : '<div class="alert success">Query berhasil — tidak ada baris yang dikembalikan.</div>') + detailsHtml('Detail teknis', r);
         } catch(err){ document.getElementById('sqlResult').innerHTML = '<div class="alert error">'+esc(apiErr(err))+'</div>'; }
       });
       document.getElementById('d1Export').onclick = function(){ window.open('/api/d1/'+id+'/export'); };
@@ -1005,21 +1107,21 @@ async function renderQueues(){
     });
   }; });
   view.querySelectorAll('[data-dlq]').forEach(function(b){ b.onclick = async function(){
-    try { var d = await api('/api/queues/'+b.getAttribute('data-dlq')+'/dlq'); document.getElementById('queueDetail').innerHTML = '<div class="card"><h2>Dead-letter queue — '+esc(b.getAttribute('data-dlq'))+'</h2><pre class="code">'+esc(JSON.stringify(d,null,2))+'</pre></div>'; }
+    try { var d = await api('/api/queues/'+b.getAttribute('data-dlq')+'/dlq'); var dlqRows = asList(d.dead_letter||d); document.getElementById('queueDetail').innerHTML = '<div class="card"><h2>Dead-letter queue — '+esc(b.getAttribute('data-dlq'))+'</h2>'+(dlqRows.length ? '<table><thead><tr><th>Waktu</th><th>Percobaan</th><th>Alasan</th><th>Body</th></tr></thead><tbody>'+dlqRows.map(function(m){ return '<tr><td class="small">'+esc(fmtDate(m.created_at||m.ts))+'</td><td>'+esc(m.attempts||'0')+'</td><td>'+esc(m.reason||'—')+'</td><td class="small">'+esc(shortJson(m.body, 300))+'</td></tr>'; }).join('')+'</tbody></table>' : '<div class="empty">Dead-letter queue kosong.</div>')+'</div>'; }
     catch(e){ toast(apiErr(e),'error'); }
   }; });
   document.getElementById('doForm').addEventListener('submit', async function(e){
     e.preventDefault(); var fd = new FormData(e.target);
     var raw = fd.get('value')||''; var value = raw;
     try { value = JSON.parse(raw); } catch(err){}
-    try { var r = await api('/api/do/'+encodeURIComponent(fd.get('class'))+'/'+encodeURIComponent(fd.get('id')), {method:'POST', body:{key:fd.get('key'), value:value}}); document.getElementById('doResult').innerHTML = '<pre class="code">'+esc(JSON.stringify(r,null,2))+'</pre>'; toast('State actor disimpan','success'); }
+    try { var r = await api('/api/do/'+encodeURIComponent(fd.get('class'))+'/'+encodeURIComponent(fd.get('id')), {method:'POST', body:{key:fd.get('key'), value:value}}); document.getElementById('doResult').innerHTML = doResultHtml(r); toast('State actor disimpan','success'); }
     catch(err){ document.getElementById('doResult').innerHTML = '<div class="alert error">'+esc(apiErr(err))+'</div>'; }
   });
   document.getElementById('doGet').onclick = async function(){
     var cls = document.querySelector('#doForm input[name=class]').value;
     var aid = document.querySelector('#doForm input[name=id]').value;
     if(!cls || !aid){ toast('Isi Class dan Actor ID dulu','error'); return; }
-    try { var r = await api('/api/do/'+encodeURIComponent(cls)+'/'+encodeURIComponent(aid)); document.getElementById('doResult').innerHTML = '<pre class="code">'+esc(JSON.stringify(r,null,2))+'</pre>'; }
+    try { var r = await api('/api/do/'+encodeURIComponent(cls)+'/'+encodeURIComponent(aid)); document.getElementById('doResult').innerHTML = doResultHtml(r); }
     catch(err){ document.getElementById('doResult').innerHTML = '<div class="alert error">'+esc(apiErr(err))+'</div>'; }
   };
   var ws = null;
@@ -1116,8 +1218,8 @@ async function renderEmail(){
   try { dns = await api(zpath('/email-routing/dns')); } catch(e){}
   try { status = await api('/api/email/status'); } catch(e){}
   view.innerHTML = '<div class="card"><h2>Status SMTP</h2>'+
-  (status ? '<pre class="code">'+esc(JSON.stringify(status,null,2))+'</pre>' : '<div class="alert info">SMTP belum terkonfigurasi — email routing hanya meneruskan ke alamat tujuan setelah SMTP dikonfigurasi di Settings / server. Cara setting: isi host SMTP, port, username, dan password di konfigurasi server, lalu cek ulang status di sini.</div>')+'</div>'+
-  '<div class="card"><h2>DNS yang dibutuhkan</h2><p class="muted">Tambahkan record berikut di DNS zona ini agar email routing aktif.</p>'+(dns ? '<pre class="code">'+esc(JSON.stringify(dns,null,2))+'</pre>' : '<div class="empty">Belum ada info DNS dari server.</div>')+'</div>'+
+  (status ? emailStatusHtml(status) : '<div class="alert info">SMTP belum terkonfigurasi — email routing hanya meneruskan ke alamat tujuan setelah SMTP dikonfigurasi di Settings / server. Cara setting: isi host SMTP, port, username, dan password di konfigurasi server, lalu cek ulang status di sini.</div>')+'</div>'+
+  '<div class="card"><h2>DNS yang dibutuhkan</h2><p class="muted">Tambahkan record berikut di DNS zona ini agar email routing aktif.</p>'+(dns && asList(dns.required_records||dns).length ? '<table><thead><tr><th>Type</th><th>Name</th><th>Content</th><th>Catatan</th></tr></thead><tbody>'+asList(dns.required_records||dns).map(function(rec){ return '<tr><td><span class="badge blue">'+esc(rec.type||'')+'</span></td><td>'+esc(rec.name||'')+'</td><td>'+esc(rec.content||'')+'</td><td class="small muted">'+esc(rec.note||'')+'</td></tr>'; }).join('')+'</tbody></table>' + (dns.smtp_configured === false ? '<p class="muted small">SMTP belum terkonfigurasi di server.</p>' : '') : '<div class="empty">Belum ada info DNS dari server.</div>')+'</div>'+
   '<div class="card"><h2>Routing Rules</h2><div class="toolbar"><button class="btn" id="addEmail">+ Tambah rule</button></div>'+
   crudTable(['Alamat','Tujuan','Status'], rules, function(r){
     return '<td>'+esc(val(r,'address','from','email')||'')+'</td><td>'+esc(val(r,'destination','to','forward_to')||'')+'</td><td>'+boolBadge(r.enabled!==false && r.enabled!==0)+'</td><td><button class="btn btn-danger btn-sm" data-del="'+esc(r.id)+'">Hapus</button></td>';
@@ -1183,7 +1285,7 @@ async function renderEdges(){
   }).join('')+'</tbody></table><div id="probeResult" style="margin-top:10px"></div>' : '<div class="empty">Belum ada data edge node dari API.</div>')+'</div>';
   view.querySelectorAll('[data-probe]').forEach(function(b){ b.onclick = async function(){
     var t0 = performance.now();
-    try { var r = await api('/api/edges/'+b.getAttribute('data-probe')+'/probe', {method:'POST', body:{}}); var ms = Math.round(performance.now()-t0); document.getElementById('probeResult').innerHTML = '<div class="alert success">Probe '+esc(b.getAttribute('data-probe'))+': '+ms+' ms (round-trip browser &rarr; API) — respons server: '+esc(JSON.stringify(r).slice(0,200))+'</div>'; }
+    try { var r = await api('/api/edges/'+b.getAttribute('data-probe')+'/probe', {method:'POST', body:{}}); var ms = Math.round(performance.now()-t0); document.getElementById('probeResult').innerHTML = '<div class="alert success">Probe '+esc(b.getAttribute('data-probe'))+': '+ms+' ms (round-trip browser &rarr; API) — status edge: <strong>'+esc(r.status||'—')+'</strong>'+(r.latency_ms!==undefined&&r.latency_ms!==null?' · latency server: '+esc(r.latency_ms)+' ms':'')+(r.error?' · '+esc(r.error):'')+'</div>'; }
     catch(e){ toast(apiErr(e),'error'); }
   }; });
 }
@@ -1207,7 +1309,7 @@ async function renderRouting(){
     var healthy = r.healthy===true || r.status==='healthy' || r.status==='up';
     return '<tr><td>'+esc(r.origin||r.address||r.host||'')+'</td><td>'+esc(r.latency_ms||r.latency||'—')+' ms</td><td><span class="badge '+(healthy?'green':'red')+'">'+(healthy?'Sehat':'Gagal')+'</span></td><td>'+esc(r.weight||'—')+'</td></tr>';
   }).join('')+'</tbody></table>' : '<div class="empty">Belum ada data rute aktif untuk zona '+esc(zone.name||zone.domain||'')+'.</div>')+
-  (data ? '<pre class="code">'+esc(JSON.stringify(data,null,2))+'</pre>' : '')+'</div>';
+  (data ? detailsHtml('Detail teknis', data) : '')+'</div>';
 }
 
 /* ---- Domain Management ---- */
@@ -1231,12 +1333,12 @@ async function renderDomains(){
   document.getElementById('domCheckForm').addEventListener('submit', async function(e){
     e.preventDefault();
     var name = new FormData(e.target).get('name');
-    try { var r = await api('/api/domains/check?name='+encodeURIComponent(name)); var avail = r.available!==undefined?r.available:r.avail; document.getElementById('domCheckResult').innerHTML = '<div class="alert '+(avail?'success':'info')+'">Domain <strong>'+esc(name)+'</strong>: '+(avail?'tersedia untuk didaftarkan.':'tidak tersedia / sudah terdaftar.')+' '+esc(JSON.stringify(r).slice(0,200))+'</div>'; }
+    try { var r = await api('/api/domains/check?name='+encodeURIComponent(name)); var avail = r.available!==undefined?r.available:r.avail; document.getElementById('domCheckResult').innerHTML = '<div class="alert '+(avail?'success':avail===false?'info':'info')+'">Domain <strong>'+esc(name)+'</strong>: '+(avail===true?'tersedia untuk didaftarkan.':avail===false?'tidak tersedia / sudah terdaftar.':'tidak dapat dipastikan ketersediaannya.')+(r.reason ? ' '+esc(r.reason) : '')+'</div>' + detailsHtml('Detail teknis', r); }
     catch(err){ document.getElementById('domCheckResult').innerHTML = '<div class="alert error">'+esc(apiErr(err))+'</div>'; }
   });
   document.getElementById('domRegForm').addEventListener('submit', async function(e){
     e.preventDefault(); var fd = new FormData(e.target);
-    try { var r = await api('/api/domains/register', {method:'POST', body:{name:fd.get('name'), years:Number(fd.get('years'))||1}}); document.getElementById('domRegResult').innerHTML = '<div class="alert success">Pendaftaran diproses: '+esc(JSON.stringify(r))+'</div>'; }
+    try { var r = await api('/api/domains/register', {method:'POST', body:{name:fd.get('name'), years:Number(fd.get('years'))||1}}); document.getElementById('domRegResult').innerHTML = '<div class="alert success">Pendaftaran diproses: <strong>'+esc(r.domain||fd.get('name'))+'</strong> ('+esc(r.years||Number(fd.get('years'))||1)+' tahun).</div>' + (r.nameserver_guide ? '<p class="muted small">'+esc(r.nameserver_guide)+'</p>' : '') + detailsHtml('Detail teknis', r); }
     catch(err){ document.getElementById('domRegResult').innerHTML = '<div class="alert error">'+esc(apiErr(err))+'</div>'; }
   });
   document.getElementById('regKeyForm').addEventListener('submit', async function(e){
