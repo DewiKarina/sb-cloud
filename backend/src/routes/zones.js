@@ -348,12 +348,24 @@ module.exports = (router) => {
   });
   router.add('GET', '/api/zones/:id/email-routing/dns', async ({ res, params, user }) => {
     const z = getZone(res, params.id, user); if (!z) return;
+    // The inbound mail gateway host is a deployment fact, never a guess:
+    // it must be set explicitly via INBOUND_MAIL_HOST. Until it is set,
+    // the MX/SPF records are reported as not_configured with content null
+    // — no placeholder (.example) is ever presented as a real record.
+    const host = (process.env.INBOUND_MAIL_HOST || '').trim() || null;
+    const configured = !!host;
     return ok(res, {
       zone: z.domain,
+      inbound_mail_host: host,
+      // SATU MX saja ke gateway inbound SB Cloud. Zoho harus tetap OFF
+      // dari MX: mengaktifkan lagi MX Zoho (mx/mx2/mx3.zoho.com) akan
+      // mencuri SEMUA mail masuk — forwarding ke Gmail maupun temp box
+      // sama-sama berakhir di Zoho, bukan di SB Cloud.
+      warning: 'Keep the domain MX pointed at the SB Cloud inbound gateway only. Re-enabling Zoho MX (mx.zoho.com) steals ALL inbound mail — Gmail forwarding and temp-box addresses alike will go to Zoho instead of SB Cloud.',
       required_records: [
-        { type: 'MX', name: '@', content: '10 mx.sbcloud.example', note: 'Point MX at the SB Cloud mail gateway. Replace mx.sbcloud.example with the gateway host from your SMTP relay settings.' },
-        { type: 'TXT', name: '@', content: 'v=spf1 include:_spf.sbcloud.example ~all', note: 'SPF record for forwarded mail.' },
-        { type: 'TXT', name: '_dmarc', content: 'v=DMARC1; p=none; rua=mailto:dmarc@' + z.domain, note: 'DMARC record.' },
+        { type: 'MX', name: '@', content: configured ? '10 ' + host : null, status: configured ? 'configured' : 'not_configured', note: configured ? 'Point MX at the SB Cloud inbound mail gateway.' : 'INBOUND_MAIL_HOST is not set — set it to the real inbound mail gateway host (the server running the SB Cloud inbound SMTP listener, e.g. mail.' + z.domain + ') before using this record.' },
+        { type: 'TXT', name: '@', content: configured ? 'v=spf1 a:' + host + ' ~all' : null, status: configured ? 'configured' : 'not_configured', note: configured ? 'SPF record authorising the inbound gateway to send forwarded mail.' : 'Depends on INBOUND_MAIL_HOST — set it first (see the MX record note).' },
+        { type: 'TXT', name: '_dmarc', content: 'v=DMARC1; p=none; rua=mailto:dmarc@' + z.domain, status: 'configured', note: 'DMARC record.' },
       ],
       smtp_configured: !!(process.env.SMTP_HOST && process.env.SMTP_USER),
     });

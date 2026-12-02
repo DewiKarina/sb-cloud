@@ -6,6 +6,8 @@
 // refused with 451 when no relay is configured — nothing is silently
 // dropped or pretended to be delivered. Every attempt is logged to the
 // email_forwards table.
+// Bind host comes from EMAIL_INBOUND_HOST (default 127.0.0.1): set it to
+// 0.0.0.0 on a VPS so the listener is reachable from the internet.
 const net = require('node:net');
 const { db, uid, now } = require('./db');
 const { smtpConfig, smtpConfigured, deliverRaw } = require('./smtp');
@@ -21,6 +23,33 @@ function findRoute(address) {
   try {
     return db.prepare('SELECT * FROM email_routes WHERE LOWER(address)=LOWER(?) AND enabled=1').get(address) || null;
   } catch { return null; }
+}
+
+// Resolve a recipient to a forwarding destination. Order matters:
+//   1. exact enabled route (address matches, case-insensitive),
+//   2. wildcard route for the domain: a row with address "*@domain"
+//      (this is what makes random temp-box addresses work without one
+//      route row per address),
+//   3. INBOUND_DEFAULT_DESTINATION env (one address, all domains).
+// Returns { destination, zone_id, via } or null when nothing matches.
+// Both ingress paths (this SMTP listener and the /api/email/inbound
+// webhook) use it, so temp-box and personal addresses are routed the
+// same way everywhere. A single MX to the SB Cloud ingress is enough:
+// SB Cloud sorts by recipient address; Zoho must stay OFF the MX.
+function resolveRoute(address) {
+  const exact = findRoute(address);
+  if (exact) return { destination: exact.destination, zone_id: exact.zone_id, via: 'route' };
+  const at = String(address || '').lastIndexOf('@');
+  if (at > 0) {
+    const domain = String(address).slice(at + 1).toLowerCase();
+    try {
+      const wild = db.prepare('SELECT * FROM email_routes WHERE LOWER(address)=LOWER(?) AND enabled=1').get('*@' + domain);
+      if (wild) return { destination: wild.destination, zone_id: wild.zone_id, via: 'wildcard' };
+    } catch { /* fall through to the env default */ }
+  }
+  const def = (process.env.INBOUND_DEFAULT_DESTINATION || '').trim();
+  if (def) return { destination: def, zone_id: null, via: 'env-default' };
+  return null;
 }
 
 // Rewrite the To: header to the destination and stamp the original
@@ -75,18 +104,18 @@ function handleConnection(socket) {
         }
         let okCount = 0, lastError = null;
         for (const rcpt of rcptTo) {
-          const route = findRoute(rcpt);
-          if (!route) {
+          const resolved = resolveRoute(rcpt);
+          if (!resolved) {
             logForward(null, mailFrom, rcpt, '', 'rejected', 'no email route for ' + rcpt);
             continue;
           }
           try {
-            const fwdRaw = rewriteForForward(raw, rcpt, route.destination);
-            await deliverRaw(cfg, mailFrom, [route.destination], fwdRaw);
-            logForward(route.zone_id, mailFrom, rcpt, route.destination, 'forwarded', null);
+            const fwdRaw = rewriteForForward(raw, rcpt, resolved.destination);
+            await deliverRaw(cfg, mailFrom, [resolved.destination], fwdRaw);
+            logForward(resolved.zone_id, mailFrom, rcpt, resolved.destination, 'forwarded', null);
             okCount++;
           } catch (e) {
-            logForward(route.zone_id, mailFrom, rcpt, route.destination, 'failed', e.message);
+            logForward(resolved.zone_id, mailFrom, rcpt, resolved.destination, 'failed', e.message);
             lastError = e.message;
           }
         }
@@ -132,8 +161,9 @@ function handleConnection(socket) {
 let server = null;
 function startInboundSmtp(port) {
   if (server) return server;
+  const host = process.env.EMAIL_INBOUND_HOST || '127.0.0.1';
   server = net.createServer(handleConnection);
-  server.listen(port, '127.0.0.1', () => console.log('[inbound-smtp] listening on 127.0.0.1:' + port));
+  server.listen(port, host, () => console.log('[inbound-smtp] listening on ' + host + ':' + port));
   server.on('error', (e) => console.error('[inbound-smtp] bind failed:', e.message));
   return server;
 }
@@ -143,4 +173,4 @@ function stopInboundSmtp() {
   server = null;
 }
 
-module.exports = { startInboundSmtp, stopInboundSmtp, findRoute, rewriteForForward };
+module.exports = { startInboundSmtp, stopInboundSmtp, findRoute, resolveRoute, rewriteForForward, logForward };

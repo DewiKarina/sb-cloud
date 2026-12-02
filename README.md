@@ -195,6 +195,11 @@ Variables. Jangan pernah commit `.env` atau nilai asli ke git.
 | `SMTP_DKIM_DOMAIN` | Opsional | Domain penandatangan DKIM. |
 | `SMTP_DKIM_SELECTOR` | Opsional | Selector DKIM. |
 | `EMAIL_INBOUND_PORT` | Opsional | Bila diisi, backend menjalankan listener SMTP inbound di port itu dan meneruskan email untuk alamat yang di-routing (lihat `/api/email/forwards`); kosong = mati. |
+| `EMAIL_INBOUND_HOST` | Opsional (`127.0.0.1`) | Host bind listener SMTP inbound. `0.0.0.0` di VPS supaya bisa dijangkau internet (port 25 tidak terekspos di Railway — di sana pakai webhook di bawah). |
+| `MAILGUN_WEBHOOK_KEY` | Opsional | Signing key webhook Mailgun untuk `POST /api/email/inbound` (HMAC-SHA256 atas `timestamp+token`). Bila ini maupun `INBOUND_WEBHOOK_SECRET` kosong, endpoint menolak semua (503). |
+| `INBOUND_WEBHOOK_SECRET` | Opsional | Shared secret untuk webhook inbound generik (`POST /api/email/inbound` JSON `{raw}` + header `X-SB-Inbound-Secret`). |
+| `INBOUND_DEFAULT_DESTINATION` | Opsional | Destinasi default (satu alamat email) bila penerima tidak cocok route eksplisit maupun wildcard `*@domain` — dipakai temp box. Kosong = tanpa default, penerima tak dikenal ditolak 422. |
+| `INBOUND_MAIL_HOST` | Opsional | Host gateway mail inbound SB Cloud (mis. `mail.sbmedia.my.id`) — dipakai `GET /api/zones/:id/email-routing/dns` untuk mengisi record MX/SPF. Kosong = record dilaporkan `not_configured`, bukan placeholder. |
 | `ACME_DIRECTORY_URL` | Opsional | Directory ACME untuk `ssl/issue` (default: Let's Encrypt **STAGING** — sertifikat staging tidak dipercaya browser; isi `https://acme-v02.api.letsencrypt.org/directory` untuk sertifikat asli, atau URL Pebble lokal untuk tes). |
 | `ACME_CONTACT_EMAIL` | Opsional | Email kontak akun ACME (dikirim ke Let's Encrypt). |
 | `ACME_INSECURE_TLS` | Opsional | `1` = jangan validasi cert TLS server ACME (untuk Pebble lokal yang cert-nya self-signed). |
@@ -279,7 +284,32 @@ EHLO, STARTTLS, AUTH PLAIN/LOGIN, multi-line reply parsing, DKIM
 `address -> destination` diteruskan verbatim lewat relay (header `To:`
 diganti tujuan + stempel `X-SB-Forwarded-For`), tercatat di
 `GET /api/email/forwards`; alamat tanpa aturan ditolak 550; tanpa relay,
-mail ditolak 451 (tidak hilang diam-diam). Contoh konfigurasi Zoho Mail
+mail ditolak 451 (tidak hilang diam-diam).
+**Ingress webhook (jalan di Railway, tempat port 25 tidak terekspos):**
+`POST /api/email/inbound` (tanpa login, diautentikasi pengirim: HMAC
+Mailgun via `MAILGUN_WEBHOOK_KEY`, atau header `X-SB-Inbound-Secret`
+via `INBOUND_WEBHOOK_SECRET`) menerima MIME mentah dari penerima mail
+(mis. Mailgun) lalu memakai pipeline penerusan yang sama. Tanpa satu
+pun kredensial itu, endpoint menolak semua (503
+`inbound_webhook_not_configured`).
+**Urutan routing penerima (sama di listener SMTP maupun webhook):**
+route eksplisit dulu (alamat pribadi, mis. `halo@sbmedia.my.id` ->
+Gmail `sakurabeatmedia@gmail.com`), lalu baris wildcard `*@domain`
+(alamat temp box acak seperti `xyz123@sbmedia.my.id` di domain yang
+sama), lalu `INBOUND_DEFAULT_DESTINATION`. Bila ketiganya tidak cocok,
+mail ditolak (422 webhook / 550 SMTP) + tercatat `rejected` di
+`email_forwards`.
+**SATU MX saja, Zoho harus tetap OFF:** arahkan MX domain hanya ke
+gateway inbound SB Cloud. Mengaktifkan lagi MX Zoho (`mx.zoho.com`)
+akan mencuri SEMUA mail masuk — forwarding Gmail maupun temp box
+sama-sama berakhir di Zoho, bukan di SB Cloud. Peringatan yang sama
+juga dikembalikan `GET /api/zones/:id/email-routing/dns` (field
+`warning`), dan record MX/SPF di sana berasal dari
+`INBOUND_MAIL_HOST` (kosong = `not_configured`, bukan placeholder).
+**Pengaman (opsional, belum dibangun):** beri temp mail subdomain
+sendiri, mis. `tmp.sbmedia.my.id`, dengan MX-nya sendiri ke jalur
+inbound yang sama + baris wildcard `*@tmp.sbmedia.my.id`, supaya temp
+mail tetap jalan walau MX apex suatu saat berubah. Contoh konfigurasi Zoho Mail
 (mailbox `admin@sbmedia.my.id` yang sudah dimiliki user — isi nilai
 sendiri, jangan commit kata sandi):
 `SMTP_HOST=smtp.zoho.com`, `SMTP_PORT=465`, `SMTP_SECURE=true`,

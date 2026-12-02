@@ -1,8 +1,10 @@
 // SB Cloud — settings, health, email status/verify/send, Zero Trust Access apps/policies.
+const crypto = require('node:crypto');
 const { db, uid, now } = require('../lib/db');
-const { ok, fail, readJson } = require('../lib/util');
+const { ok, fail, readJson, readBody, parseMultipart } = require('../lib/util');
 const { verifyJwt } = require('../lib/auth');
 const smtp = require('../lib/smtp');
+const { resolveRoute, rewriteForForward, logForward } = require('../lib/inbound-smtp');
 const { isEmail, isSingleLine } = require('../lib/validate');
 const { isAdmin, requireAdmin } = require('../lib/ownership');
 
@@ -12,6 +14,19 @@ const SECRET_SETTING_RE = /api[_-]?key|secret|password|token/i;
 
 function smtpHowTo() {
   return 'Set SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASSWORD (and optionally SMTP_FROM, SMTP_SECURE=true) as environment variables, then restart the backend. Example (Zoho Mail, mailbox admin@sbmedia.my.id): SMTP_HOST=smtp.zoho.com, SMTP_PORT=465, SMTP_SECURE=true, SMTP_USER=admin@sbmedia.my.id, SMTP_PASSWORD=<app password dari Zoho, bukan kata sandi login web>, SMTP_FROM=admin@sbmedia.my.id. Without a relay, email is not sent and /api/email/status reports configured:false. Optional DKIM: SMTP_DKIM_PRIVATE_KEY (PEM), SMTP_DKIM_DOMAIN, SMTP_DKIM_SELECTOR.';
+}
+
+// First mailbox address in a raw-MIME header: <a@b.c> wins, else a bare
+// a@b.c token. Only the header block (before the blank line) is scanned.
+function headerMailbox(raw, headerName) {
+  const head = String(raw).split('\r\n\r\n')[0] || '';
+  const m = head.match(new RegExp('^' + headerName + ':\\s*(.*)$', 'im'));
+  if (!m) return '';
+  const v = m[1].trim();
+  const angled = v.match(/<([^<>@\s]+@[^<>\s]+)>/);
+  if (angled) return angled[1];
+  const bare = v.match(/([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})/);
+  return bare ? bare[1] : '';
 }
 
 module.exports = (router) => {
@@ -102,6 +117,100 @@ module.exports = (router) => {
       return fail(res, 502, 'smtp_failed', 'SMTP send failed: ' + e.message);
     }
   });
+  // ---- Inbound email webhook (Mailgun / generic) ----
+  // Receives raw MIME from an inbound-mail service and feeds it into the
+  // same forwarding pipeline the inbound SMTP listener uses
+  // (resolveRoute -> rewriteForForward -> deliverRaw via the relay).
+  // This is the ingress that works on Railway, where port 25 is not
+  // exposed: the receiver (e.g. Mailgun) accepts the mail and POSTs it
+  // here over HTTPS.
+  // No login auth: the webhook is authenticated by the SENDER instead
+  // (Mailgun HMAC or a shared-secret header). If neither credential is
+  // configured the endpoint refuses everything (503) — mail is never
+  // accepted unauthenticated.
+  // Routing order (resolveRoute, same as the SMTP listener): exact
+  // email_routes row first (personal addresses, e.g. halo@ -> Gmail),
+  // then a wildcard row "*@domain" (random temp-box addresses on the
+  // same domain), then INBOUND_DEFAULT_DESTINATION env. Only when none
+  // of the three matches is the mail rejected (422 + logged).
+  // ONE MX only: point the domain MX at the SB Cloud ingress and keep
+  // Zoho OFF the MX — re-enabling Zoho MX (mx.zoho.com) steals ALL
+  // inbound mail (Gmail forwarding and temp box alike) to Zoho.
+  // Safeguard option (documented, not built yet): give temp mail its
+  // own subdomain, e.g. tmp.sbmedia.my.id, with its own MX to the same
+  // inbound path, so temp mail keeps working even if the apex MX ever
+  // changes; the wildcard row "*@tmp.sbmedia.my.id" then routes it.
+  router.add('POST', '/api/email/inbound', async ({ req, res }) => {
+    const mailgunKey = process.env.MAILGUN_WEBHOOK_KEY || '';
+    const sharedSecret = process.env.INBOUND_WEBHOOK_SECRET || '';
+    if (!mailgunKey && !sharedSecret) {
+      return fail(res, 503, 'inbound_webhook_not_configured', 'inbound webhook not configured: set MAILGUN_WEBHOOK_KEY (Mailgun) or INBOUND_WEBHOOK_SECRET (generic webhook) as an environment variable, then restart the backend.');
+    }
+    let raw = '';
+    let recipient = '';
+    let sender = '';
+    const ct = req.headers['content-type'] || '';
+    try {
+      if (ct.includes('multipart/form-data')) {
+        // Mailgun posts multipart form: body-mime (raw MIME) + timestamp,
+        // token, signature (HMAC-SHA256 of timestamp+token with the
+        // webhook signing key). Other fields: recipient, sender.
+        const buf = await readBody(req);
+        const { fields } = parseMultipart(req, buf);
+        raw = fields['body-mime'] || fields.raw || fields.mime || '';
+        recipient = fields.recipient || fields.to || '';
+        sender = fields.sender || fields.from || '';
+        if (fields.timestamp && fields.token && fields.signature) {
+          if (!mailgunKey) {
+            return fail(res, 401, 'webhook_auth_failed', 'Mailgun webhook key is not configured on this server.');
+          }
+          const expected = crypto.createHmac('sha256', mailgunKey).update(String(fields.timestamp) + String(fields.token)).digest('hex');
+          const a = Buffer.from(expected, 'utf8');
+          const b = Buffer.from(String(fields.signature), 'utf8');
+          if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+            return fail(res, 401, 'webhook_auth_failed', 'Mailgun webhook signature is invalid.');
+          }
+        } else if (!sharedSecret || req.headers['x-sb-inbound-secret'] !== sharedSecret) {
+          return fail(res, 401, 'webhook_auth_failed', 'Missing or invalid X-SB-Inbound-Secret header.');
+        }
+      } else {
+        // Generic webhook: JSON { raw, recipient?, sender? } with the
+        // shared secret in the X-SB-Inbound-Secret header.
+        let body; try { body = await readJson(req); } catch (e) { return fail(res, 400, 'invalid_json', e.message); }
+        if (!sharedSecret || req.headers['x-sb-inbound-secret'] !== sharedSecret) {
+          return fail(res, 401, 'webhook_auth_failed', 'Missing or invalid X-SB-Inbound-Secret header.');
+        }
+        raw = body.raw || body.mime || '';
+        recipient = body.recipient || body.to || '';
+        sender = body.sender || body.from || '';
+      }
+    } catch (e) {
+      return fail(res, 400, 'invalid_body', e.message);
+    }
+    if (!raw) return fail(res, 400, 'invalid_email', 'No raw MIME message supplied (Mailgun: body-mime field; JSON: raw field).');
+    if (!recipient) recipient = headerMailbox(raw, 'To');
+    if (!sender) sender = headerMailbox(raw, 'From');
+    if (!recipient) return fail(res, 400, 'invalid_email', 'No recipient address found in the message.');
+    const resolved = resolveRoute(recipient);
+    if (!resolved) {
+      logForward(null, sender, recipient, '', 'rejected', 'no email route for ' + recipient);
+      return fail(res, 422, 'no_route', 'No email route for ' + recipient + '. Add one in Email Routing (exact address, "*@domain" wildcard, or INBOUND_DEFAULT_DESTINATION).');
+    }
+    if (!smtp.smtpConfigured()) {
+      logForward(resolved.zone_id, sender, recipient, resolved.destination, 'failed', 'SMTP relay not configured');
+      return fail(res, 503, 'smtp_not_configured', 'No SMTP relay is configured. ' + smtpHowTo());
+    }
+    try {
+      const cfg = smtp.smtpConfig();
+      const fwdRaw = rewriteForForward(raw, recipient, resolved.destination);
+      await smtp.deliverRaw(cfg, sender || cfg.from, [resolved.destination], fwdRaw);
+      logForward(resolved.zone_id, sender, recipient, resolved.destination, 'forwarded', null);
+      return ok(res, { forwarded: true, to: recipient, destination: resolved.destination, via: resolved.via });
+    } catch (e) {
+      logForward(resolved.zone_id, sender, recipient, resolved.destination, 'failed', e.message);
+      return fail(res, 502, 'forward_failed', 'Forwarding failed: ' + e.message);
+    }
+  }, { auth: false });
   // Forwarding log for the inbound SMTP listener (see src/lib/inbound-smtp.js).
   router.add('GET', '/api/email/forwards', async ({ res, query, user }) => {
     const limit = Math.min(parseInt(query.limit || '50', 10) || 50, 200);
