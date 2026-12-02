@@ -26,10 +26,16 @@ async function api(path, opts){
   var headers = {'Content-Type':'application/json'};
   var tok = getToken();
   if(tok) headers['Authorization']='Bearer '+tok;
+  // Timeout: tanpa ini, fetch yang menggantung membuat halaman membeku
+  // selamanya di "Memuat…" / "API: memeriksa…" tanpa pernah error.
+  var controller = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+  var timer = null;
+  if(controller){ timer = setTimeout(function(){ controller.abort(); }, opts.timeout || 15000); }
   var res;
   try {
-    res = await fetch(path, {method:opts.method||'GET', headers:headers, body:opts.body?JSON.stringify(opts.body):undefined});
+    res = await fetch(path, {method:opts.method||'GET', headers:headers, body:opts.body?JSON.stringify(opts.body):undefined, signal:controller?controller.signal:undefined});
   } catch(e){ throw new Error('Gagal menghubungi server: '+e.message); }
+  finally { if(timer) clearTimeout(timer); }
   var json = null;
   try { json = await res.json(); } catch(e){ throw new Error('Respons server bukan JSON (HTTP '+res.status+')'); }
   if(!json.ok){ var m = (json.error&&json.error.message) || ('HTTP '+res.status); throw new Error(m); }
@@ -39,7 +45,13 @@ async function apiForm(path, formData){
   var headers = {};
   var tok = getToken();
   if(tok) headers['Authorization']='Bearer '+tok;
-  var res = await fetch(path, {method:'POST', headers:headers, body:formData});
+  var controller = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+  var timer = null;
+  if(controller){ timer = setTimeout(function(){ controller.abort(); }, 15000); }
+  var res;
+  try {
+    res = await fetch(path, {method:'POST', headers:headers, body:formData, signal:controller?controller.signal:undefined});
+  } finally { if(timer) clearTimeout(timer); }
   var json = await res.json().catch(function(){ return null; });
   if(!json || !json.ok){ throw new Error((json&&json.error&&json.error.message)||('HTTP '+res.status)); }
   return json.data;
@@ -64,14 +76,25 @@ function requireAuth(){
 /* ---- Zones ---- */
 var zonesCache = [];
 async function loadZones(){
-  try { zonesCache = await api('/api/zones') || []; }
-  catch(e){ zonesCache = []; }
-  var sel = document.getElementById('zoneSelect');
-  var cur = getZoneId();
-  sel.innerHTML = '<option value="">— pilih zona —</option>' + zonesCache.map(function(z){
-    return '<option value="'+esc(z.id)+'"'+(String(z.id)===String(cur)?' selected':'')+'>'+esc(z.name||z.domain||z.id)+'</option>';
-  }).join('');
-  if(cur && !zonesCache.some(function(z){ return String(z.id)===String(cur); })) setZoneId('');
+  // TIDAK BOLEH throw: semua pemanggil (init, login, signup, semua render*)
+  // mengandalkannya, dan satu throw di sini dulu mematikan boot aplikasi.
+  // Backend mengembalikan {zones:[...]} dibungkus {ok:true,data:...},
+  // jadi api() menghasilkan OBJEK, bukan array — buka dengan asList().
+  try {
+    var d = await api('/api/zones');
+    zonesCache = asList(d && d.zones !== undefined ? d.zones : d);
+  } catch(e){ zonesCache = []; }
+  if(!Array.isArray(zonesCache)) zonesCache = [];
+  try {
+    var sel = document.getElementById('zoneSelect');
+    var cur = getZoneId();
+    if(sel){
+      sel.innerHTML = '<option value="">— pilih zona —</option>' + zonesCache.map(function(z){
+        return '<option value="'+esc(z.id)+'"'+(String(z.id)===String(cur)?' selected':'')+'>'+esc(z.name||z.domain||z.id)+'</option>';
+      }).join('');
+    }
+    if(cur && !zonesCache.some(function(z){ return String(z.id)===String(cur); })) setZoneId('');
+  } catch(e){ /* dropdown gagal dirender: jangan matikan halaman */ }
   return zonesCache;
 }
 function activeZone(){ return zonesCache.find(function(z){ return String(z.id)===String(getZoneId()); }) || null; }
@@ -210,7 +233,8 @@ async function renderLogin(){
     try {
       var d = await api('/api/auth/login', {method:'POST', body:{email:fd.get('email'), password:fd.get('password')}});
       setToken(d.token || d.access_token || d.session);
-      await loadMe(); await loadZones();
+      try { await loadMe(); } catch(e){}
+      try { await loadZones(); } catch(e){}
       toast('Berhasil masuk','success'); location.hash = '#/';
     } catch(err){ document.getElementById('authErr').innerHTML = '<div class="alert error">'+esc(apiErr(err))+'</div>'; }
   });
@@ -227,7 +251,8 @@ async function renderSignup(){
     try {
       var d = await api('/api/auth/signup', {method:'POST', body:{name:fd.get('name'), email:fd.get('email'), password:fd.get('password')}});
       setToken(d.token || d.access_token || d.session);
-      await loadMe(); await loadZones();
+      try { await loadMe(); } catch(e){}
+      try { await loadZones(); } catch(e){}
       toast('Akun dibuat, selamat datang','success'); location.hash = '#/';
     } catch(err){ document.getElementById('authErr').innerHTML = '<div class="alert error">'+esc(apiErr(err))+'</div>'; }
   });
@@ -276,7 +301,7 @@ function openZoneModal(){
     try {
       var d = await api('/api/zones', {method:'POST', body:{domain:fd.get('domain'), origin_host:fd.get('origin_host'), origin_port:Number(fd.get('origin_port'))||80, origin_protocol:fd.get('origin_protocol'), ssl_mode:fd.get('ssl_mode')}});
       closeModal(); toast('Zona dibuat','success');
-      await loadZones();
+      try { await loadZones(); } catch(e){}
       var z = d.zone || d;
       if(z && z.id) setZoneId(z.id);
       render();
@@ -1291,7 +1316,12 @@ async function checkHealth(){
 }
 window.addEventListener('hashchange', render);
 (async function init(){
-  if(getToken()){ await loadMe(); await loadZones(); }
-  checkHealth();
+  // Boot tidak boleh mati karena satu pemuatan gagal: checkHealth() dan
+  // render() harus selalu jalan, apa pun yang terjadi di atas.
+  if(getToken()){
+    try { await loadMe(); } catch(e){}
+    try { await loadZones(); } catch(e){}
+  }
+  try { checkHealth(); } catch(e){}
   render();
 })();
