@@ -30,6 +30,18 @@
    (h) Envelope sender (MAIL FROM) saat meneruskan adalah SMTP_FROM
        (alamat relay, gaya SRS), bukan pengirim asli — supaya relay
        (mis. Mailgun) menerima pesan dan SPF lolos di tujuan.
+   (i) Payload Mailgun ASLI (regresi bug 400, 2026-12-03): forward() ke
+       URL biasa (tidak berakhiran "mime"/"json") untuk pesan tanpa
+       lampiran dikirim Mailgun sebagai application/x-www-form-urlencoded
+       TANPA body-mime — handler lama memaksanya lewat cabang JSON dan
+       menjawab 400 invalid_json untuk SEMUA pesan asli (dua 400 di log
+       Mailgun 06:20 + 06:30 WIB, Delivered HTTP 0). Yang ditegaskan:
+       urlencoded tanpa body-mime + HMAC valid -> 200 + rekonstruksi
+       diteruskan; urlencoded signature salah -> 401; urlencoded tanpa
+       field isi -> 400 invalid_email; multipart body-mime sebagai FILE
+       part -> 200 (MIME verbatim); multipart tanpa body-mime -> 200
+       (rekonstruksi); urlencoded DENGAN body-mime (bentuk URL "mime")
+       -> 200.
    Tanpa dependensi npm. Jalankan dari root repo: node test/email-inbound.js
    Keluar 0 bila semua lolos, 1 bila ada yang gagal. */
 'use strict';
@@ -128,6 +140,55 @@ function mailgunFields(raw, recipient) {
   const token = crypto.randomBytes(16).toString('hex');
   const signature = crypto.createHmac('sha256', MG_KEY).update(timestamp + token).digest('hex');
   return { recipient, sender: 'sender@example.com', 'body-mime': raw, timestamp, token, signature };
+}
+
+// Field-field yang dikirim Mailgun forward() ke URL BIASA (tidak berakhiran
+// "mime"/"json") untuk pesan tanpa lampiran — persis bentuk yang sampai ke
+// endpoint live 2026-12-03 dan ditolak 400 sebelum perbaikan: TIDAK ada
+// body-mime, dan content-type-nya application/x-www-form-urlencoded.
+function mailgunParsedFields(recipient) {
+  const timestamp = String(Math.floor(Date.now() / 1000));
+  const token = crypto.randomBytes(25).toString('hex');
+  return {
+    recipient,
+    sender: 'sender@example.com',
+    from: 'Vikri Geleng <sender@example.com>',
+    subject: 'Tes 2',
+    'body-plain': 'Tes 2\r\n',
+    'body-html': '<div dir="ltr">Tes 2</div>\r\n',
+    'stripped-text': 'Tes 2',
+    'stripped-signature': '',
+    'stripped-html': '<div dir="ltr">Tes 2</div>',
+    'attachment-count': '0',
+    'message-headers': JSON.stringify([
+      ['From', 'Vikri Geleng <sender@example.com>'],
+      ['To', recipient],
+      ['Subject', 'Tes 2'],
+      ['Date', 'Wed, 03 Dec 2026 06:20:24 +0700'],
+      ['Message-ID', '<tes2@mail.example.com>'],
+      ['MIME-Version', '1.0'],
+      ['Content-Type', 'multipart/alternative; boundary="000000000000a1b2c3d4e5f6"'],
+    ]),
+    'content-type': 'multipart/alternative; boundary="000000000000a1b2c3d4e5f6"',
+    timestamp, token,
+    signature: crypto.createHmac('sha256', MG_KEY).update(timestamp + token).digest('hex'),
+  };
+}
+function urlencoded(fields) {
+  return new URLSearchParams(fields).toString();
+}
+// Multipart yang sama, tapi body-mime sebagai FILE part (filename="...") —
+// varian yang dikirim sebagian pengirim Mailgun; parser lama menaruhnya di
+// files[] sehingga handler tidak pernah melihatnya.
+function multipartWithFile(fields, fileField, filename, contentType, data) {
+  const boundary = '----sbcloud-test-' + crypto.randomBytes(8).toString('hex');
+  let out = '';
+  for (const [k, v] of Object.entries(fields)) {
+    out += '--' + boundary + '\r\nContent-Disposition: form-data; name="' + k + '"\r\n\r\n' + v + '\r\n';
+  }
+  out += '--' + boundary + '\r\nContent-Disposition: form-data; name="' + fileField + '"; filename="' + filename + '"\r\nContent-Type: ' + contentType + '\r\n\r\n' + data + '\r\n';
+  out += '--' + boundary + '--\r\n';
+  return { body: out, contentType: 'multipart/form-data; boundary=' + boundary };
 }
 
 function readCapture() {
@@ -282,6 +343,50 @@ async function killAll() {
     const fwd4 = await req(base3, 'GET', '/api/email/forwards', { headers: { Authorization: 'Bearer ' + token3 } });
     const rows4 = (fwd4.json && fwd4.json.data && fwd4.json.data.forwards) || [];
     check("(g) env default tercatat 'forwarded'", rows4.some((r) => r.to_addr === 'acak999@sbmedia.my.id' && r.status === 'forwarded' && r.destination === 'envdefault@tempmail.local'), 'rows=' + rows4.length);
+
+    // (i) Payload Mailgun ASLI (regresi bug 400, 2026-12-03). Semua kirim
+    // ke server 1 (route halo@ -> dest@tempmail.local sudah ada).
+    const beforeI = readCapture().length;
+    // (i1) urlencoded tanpa body-mime + HMAC valid -> 200, rekonstruksi.
+    const ue1 = urlencoded(mailgunParsedFields('halo@sbmedia.my.id'));
+    const ueOk = await req(base1, 'POST', '/api/email/inbound', { headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, rawBody: ue1 });
+    check('(i1) urlencoded Mailgun asli (tanpa body-mime) -> 200 forwarded', ueOk.status === 200 && ueOk.json && ueOk.json.data && ueOk.json.data.forwarded === true && ueOk.json.data.destination === 'dest@tempmail.local', 'status=' + ueOk.status + ' ' + ueOk.text.slice(0, 200));
+    await sleep(300);
+    captured = readCapture();
+    check('(i1) relay menerima pesan rekonstruksi ke dest@tempmail.local', captured.length === beforeI + 1 && captured[captured.length - 1].rcpt_to.includes('dest@tempmail.local'), 'captured=' + captured.length);
+    check('(i1) pesan rekonstruksi berisi subjek + isi asli + stempel forward', captured.length === beforeI + 1 && captured[captured.length - 1].data.includes('Subject: Tes 2') && captured[captured.length - 1].data.includes('Tes 2') && captured[captured.length - 1].data.includes('X-SB-Forwarded-For: halo@sbmedia.my.id'), captured.length ? captured[captured.length - 1].data.slice(0, 200) : 'tidak ada pesan');
+    // (i2) urlencoded dengan signature salah -> 401, tanpa pesan baru.
+    const badUe = mailgunParsedFields('halo@sbmedia.my.id');
+    badUe.signature = '0'.repeat(64);
+    const ueBad = await req(base1, 'POST', '/api/email/inbound', { headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, rawBody: urlencoded(badUe) });
+    check('(i2) urlencoded signature salah -> 401', ueBad.status === 401, 'status=' + ueBad.status);
+    await sleep(200);
+    check('(i2) tidak ada pesan baru ke relay setelah 401', readCapture().length === beforeI + 1, 'captured=' + readCapture().length);
+    // (i3) urlencoded tanpa field isi apa pun -> 400 invalid_email.
+    const emptyUe = mailgunParsedFields('halo@sbmedia.my.id');
+    delete emptyUe['body-plain']; delete emptyUe['body-html'];
+    delete emptyUe['stripped-text']; delete emptyUe['stripped-html'];
+    const ueEmpty = await req(base1, 'POST', '/api/email/inbound', { headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, rawBody: urlencoded(emptyUe) });
+    check('(i3) urlencoded tanpa body-plain/html -> 400 invalid_email', ueEmpty.status === 400 && ueEmpty.json && ueEmpty.json.error && ueEmpty.json.error.code === 'invalid_email', 'status=' + ueEmpty.status + ' ' + ueEmpty.text.slice(0, 160));
+    // (i4) multipart, body-mime HANYA sebagai FILE part -> 200, verbatim.
+    const rawFile = mime({ from: 'sender@example.com', to: 'halo@sbmedia.my.id', subject: 'Tes file part', body: 'Isi file part.' });
+    const f4 = mailgunFields(rawFile, 'halo@sbmedia.my.id');
+    delete f4['body-mime'];
+    const mpFile = multipartWithFile(f4, 'body-mime', 'message.mime', 'message/rfc822', rawFile);
+    const fileOk = await req(base1, 'POST', '/api/email/inbound', { headers: { 'Content-Type': mpFile.contentType }, rawBody: mpFile.body });
+    check('(i4) multipart body-mime sebagai file part -> 200 forwarded', fileOk.status === 200 && fileOk.json && fileOk.json.data && fileOk.json.data.forwarded === true, 'status=' + fileOk.status + ' ' + fileOk.text.slice(0, 200));
+    await sleep(300);
+    captured = readCapture();
+    check('(i4) relay menerima MIME verbatim dari file part', captured.length === beforeI + 2 && captured[captured.length - 1].data.includes('Subject: Tes file part') && captured[captured.length - 1].data.includes('Isi file part.'), 'captured=' + captured.length);
+    // (i5) multipart tanpa body-mime (field parse saja) -> 200 rekonstruksi.
+    const mpParsed = multipart(mailgunParsedFields('halo@sbmedia.my.id'));
+    const mpParsedOk = await req(base1, 'POST', '/api/email/inbound', { headers: { 'Content-Type': mpParsed.contentType }, rawBody: mpParsed.body });
+    check('(i5) multipart tanpa body-mime -> 200 forwarded (rekonstruksi)', mpParsedOk.status === 200 && mpParsedOk.json && mpParsedOk.json.data && mpParsedOk.json.data.forwarded === true, 'status=' + mpParsedOk.status + ' ' + mpParsedOk.text.slice(0, 200));
+    // (i6) urlencoded DENGAN body-mime (bentuk URL berakhiran mime) -> 200.
+    const ueMimeFields = mailgunParsedFields('halo@sbmedia.my.id');
+    ueMimeFields['body-mime'] = raw1;
+    const ueMime = await req(base1, 'POST', '/api/email/inbound', { headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, rawBody: urlencoded(ueMimeFields) });
+    check('(i6) urlencoded DENGAN body-mime -> 200 forwarded', ueMime.status === 200 && ueMime.json && ueMime.json.data && ueMime.json.data.forwarded === true, 'status=' + ueMime.status + ' ' + ueMime.text.slice(0, 200));
   } catch (e) {
     fail++;
     console.log('FAIL: exception tak terduga — ' + (e && e.stack || e));

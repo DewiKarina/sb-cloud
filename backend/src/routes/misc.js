@@ -29,6 +29,69 @@ function headerMailbox(raw, headerName) {
   return bare ? bare[1] : '';
 }
 
+// Reconstruct a minimal RFC 5322 message from Mailgun's parsed fields.
+// Mailgun forward() to a plain URL (not ending in "mime") never sends
+// body-mime — only body-plain/body-html (+ stripped-*) and the original
+// headers as message-headers (JSON [[name, value], ...]). Without this,
+// every real Mailgun forward to such a URL is rejected 400 even after
+// the body parses (diagnosis 2026-12-03: forward asli ke URL ini selalu
+// application/x-www-form-urlencoded tanpa body-mime). The result is a
+// genuine reconstruction, not the byte-identical original: it keeps the
+// original From/To/Subject/Date/Message-ID when message-headers provides
+// them, plus the plain + HTML bodies. rewriteForForward() then applies
+// the usual To: rewrite + X-SB-Forwarded-For stamp on top.
+function buildRawFromMailgunFields(fields) {
+  if (!fields || typeof fields !== 'object') return '';
+  const plain = fields['body-plain'] || fields['stripped-text'] || '';
+  const html = fields['body-html'] || fields['stripped-html'] || '';
+  if (!plain && !html) return '';
+  const clean = (s) => String(s).replace(/[\r\n]+/g, ' ').trim();
+  const crlf = (s) => String(s).replace(/\r\n/g, '\n').replace(/\n/g, '\r\n');
+  // Original headers when Mailgun provides them (message-headers JSON).
+  // Content-Type / Content-Transfer-Encoding are dropped: they describe
+  // the ORIGINAL MIME structure, which we do not have — the rebuilt body
+  // gets its own Content-Type below. Any X-SB-Forwarded-For is dropped
+  // too (rewriteForForward stamps a fresh one).
+  let kept = [];
+  try {
+    const mh = fields['message-headers'] ? JSON.parse(fields['message-headers']) : null;
+    if (Array.isArray(mh)) {
+      kept = mh.filter((h) => Array.isArray(h) && h.length === 2 && typeof h[0] === 'string' && typeof h[1] === 'string')
+        .map(([n, v]) => [clean(n), clean(v)])
+        .filter(([n]) => n && !/^(content-type|content-transfer-encoding|x-sb-forwarded-for)$/i.test(n));
+    }
+  } catch { kept = []; }
+  const has = (name) => kept.some(([n]) => n.toLowerCase() === name.toLowerCase());
+  const from = fields.from || fields.sender || '';
+  const to = fields.recipient || fields.to || '';
+  const subject = fields.subject || '';
+  if (from && !has('from')) kept.unshift(['From', clean(from)]);
+  if (to && !has('to')) kept.push(['To', clean(to)]);
+  if (subject && !has('subject')) kept.push(['Subject', clean(subject)]);
+  if (!has('date')) {
+    const ts = parseInt(fields.timestamp, 10);
+    kept.push(['Date', Number.isFinite(ts) && ts > 0 ? new Date(ts * 1000).toUTCString() : new Date().toUTCString()]);
+  }
+  if (!has('mime-version')) kept.push(['MIME-Version', '1.0']);
+  let body = '';
+  let contentType = '';
+  if (plain && html) {
+    const boundary = 'sbcloud-' + crypto.randomBytes(8).toString('hex');
+    contentType = 'multipart/alternative; boundary="' + boundary + '"';
+    body = '--' + boundary + '\r\nContent-Type: text/plain; charset="utf-8"\r\nContent-Transfer-Encoding: 8bit\r\n\r\n'
+      + crlf(plain) + '\r\n--' + boundary + '\r\nContent-Type: text/html; charset="utf-8"\r\nContent-Transfer-Encoding: 8bit\r\n\r\n'
+      + crlf(html) + '\r\n--' + boundary + '--';
+  } else if (plain) {
+    contentType = 'text/plain; charset="utf-8"';
+    body = crlf(plain);
+  } else {
+    contentType = 'text/html; charset="utf-8"';
+    body = crlf(html);
+  }
+  const headers = [...kept.map(([n, v]) => n + ': ' + v), 'Content-Type: ' + contentType, 'Content-Transfer-Encoding: 8bit'];
+  return headers.join('\r\n') + '\r\n\r\n' + body + '\r\n';
+}
+
 module.exports = (router) => {
   router.add('GET', '/api/health', async ({ res }) => ok(res, { ok: true, service: 'sb-cloud', version: '0.1.0' }), { auth: false });
 
@@ -118,12 +181,22 @@ module.exports = (router) => {
     }
   });
   // ---- Inbound email webhook (Mailgun / generic) ----
-  // Receives raw MIME from an inbound-mail service and feeds it into the
+  // Receives a message from an inbound-mail service and feeds it into the
   // same forwarding pipeline the inbound SMTP listener uses
   // (resolveRoute -> rewriteForForward -> deliverRaw via the relay).
   // This is the ingress that works on Railway, where port 25 is not
   // exposed: the receiver (e.g. Mailgun) accepts the mail and POSTs it
   // here over HTTPS.
+  // Body shapes accepted (Mailgun forward() varies by URL + attachments):
+  //   * multipart/form-data — with body-mime as a field OR as a file part;
+  //   * application/x-www-form-urlencoded — what Mailgun actually sends
+  //     to a plain forward URL (not ending in "mime"/"json") for a message
+  //     without attachments; multipart only arrives WITH attachments;
+  //   * application/json { raw, recipient?, sender? } — generic webhook.
+  // A plain forward URL gets NO body-mime at all (only URLs ending in
+  // "mime" do) — just parsed fields (body-plain/body-html/message-headers).
+  // In that case the raw message is RECONSTRUCTED from those fields
+  // (buildRawFromMailgunFields) instead of rejecting the post.
   // No login auth: the webhook is authenticated by the SENDER instead
   // (Mailgun HMAC or a shared-secret header). If neither credential is
   // configured the endpoint refuses everything (503) — mail is never
@@ -146,48 +219,73 @@ module.exports = (router) => {
     if (!mailgunKey && !sharedSecret) {
       return fail(res, 503, 'inbound_webhook_not_configured', 'inbound webhook not configured: set MAILGUN_WEBHOOK_KEY (Mailgun) or INBOUND_WEBHOOK_SECRET (generic webhook) as an environment variable, then restart the backend.');
     }
-    let raw = '';
-    let recipient = '';
-    let sender = '';
+    // Parse the body into one flat `fields` map first. Mailgun does NOT
+    // always post multipart: a forward() URL that does not end in
+    // "mime"/"json" gets application/x-www-form-urlencoded for a message
+    // without attachments (multipart only when it HAS attachments).
+    // The old code fell through to the JSON branch for urlencoded bodies
+    // and answered every real Mailgun forward 400 invalid_json.
     const ct = req.headers['content-type'] || '';
+    let fields = {};
+    let files = [];
+    let isForm = false;
+    let buf;
+    try {
+      buf = await readBody(req);
+    } catch (e) {
+      return fail(res, 400, 'invalid_body', e.message);
+    }
     try {
       if (ct.includes('multipart/form-data')) {
-        // Mailgun posts multipart form: body-mime (raw MIME) + timestamp,
-        // token, signature (HMAC-SHA256 of timestamp+token with the
-        // webhook signing key). Other fields: recipient, sender.
-        const buf = await readBody(req);
-        const { fields } = parseMultipart(req, buf);
-        raw = fields['body-mime'] || fields.raw || fields.mime || '';
-        recipient = fields.recipient || fields.to || '';
-        sender = fields.sender || fields.from || '';
-        if (fields.timestamp && fields.token && fields.signature) {
-          if (!mailgunKey) {
-            return fail(res, 401, 'webhook_auth_failed', 'Mailgun webhook key is not configured on this server.');
-          }
-          const expected = crypto.createHmac('sha256', mailgunKey).update(String(fields.timestamp) + String(fields.token)).digest('hex');
-          const a = Buffer.from(expected, 'utf8');
-          const b = Buffer.from(String(fields.signature), 'utf8');
-          if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
-            return fail(res, 401, 'webhook_auth_failed', 'Mailgun webhook signature is invalid.');
-          }
-        } else if (!sharedSecret || req.headers['x-sb-inbound-secret'] !== sharedSecret) {
-          return fail(res, 401, 'webhook_auth_failed', 'Missing or invalid X-SB-Inbound-Secret header.');
-        }
+        isForm = true;
+        const parsed = parseMultipart(req, buf);
+        fields = parsed.fields;
+        files = parsed.files;
+      } else if (ct.includes('application/x-www-form-urlencoded')) {
+        isForm = true;
+        fields = Object.fromEntries(new URLSearchParams(buf.toString('utf8')));
       } else {
         // Generic webhook: JSON { raw, recipient?, sender? } with the
         // shared secret in the X-SB-Inbound-Secret header.
-        let body; try { body = await readJson(req); } catch (e) { return fail(res, 400, 'invalid_json', e.message); }
-        if (!sharedSecret || req.headers['x-sb-inbound-secret'] !== sharedSecret) {
-          return fail(res, 401, 'webhook_auth_failed', 'Missing or invalid X-SB-Inbound-Secret header.');
+        if (buf.length) {
+          try { fields = JSON.parse(buf.toString('utf8')); }
+          catch { return fail(res, 400, 'invalid_json', 'invalid JSON body'); }
         }
-        raw = body.raw || body.mime || '';
-        recipient = body.recipient || body.to || '';
-        sender = body.sender || body.from || '';
       }
     } catch (e) {
       return fail(res, 400, 'invalid_body', e.message);
     }
-    if (!raw) return fail(res, 400, 'invalid_email', 'No raw MIME message supplied (Mailgun: body-mime field; JSON: raw field).');
+    // Auth (unchanged rules, applied to every body shape): for form posts
+    // (multipart / urlencoded) a Mailgun signature (timestamp+token+
+    // signature, HMAC-SHA256 with the webhook signing key) wins when
+    // present; otherwise the shared-secret header is required. The
+    // generic JSON path keeps its old rule: shared secret only.
+    if (isForm && fields.timestamp && fields.token && fields.signature) {
+      if (!mailgunKey) {
+        return fail(res, 401, 'webhook_auth_failed', 'Mailgun webhook key is not configured on this server.');
+      }
+      const expected = crypto.createHmac('sha256', mailgunKey).update(String(fields.timestamp) + String(fields.token)).digest('hex');
+      const a = Buffer.from(expected, 'utf8');
+      const b = Buffer.from(String(fields.signature), 'utf8');
+      if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+        return fail(res, 401, 'webhook_auth_failed', 'Mailgun webhook signature is invalid.');
+      }
+    } else if (!sharedSecret || req.headers['x-sb-inbound-secret'] !== sharedSecret) {
+      return fail(res, 401, 'webhook_auth_failed', 'Missing or invalid X-SB-Inbound-Secret header.');
+    }
+    // Raw MIME: body-mime as a field, or as a file part (Mailgun sends it
+    // that way on some multipart variants), or JSON raw/mime. When there
+    // is none — a plain forward URL never gets body-mime — reconstruct the
+    // message from Mailgun's parsed fields instead of rejecting the post.
+    let raw = fields['body-mime'] || fields.raw || fields.mime || '';
+    if (!raw) {
+      const fileMime = files.find((f) => f.field === 'body-mime' || f.field === 'raw' || f.field === 'mime');
+      if (fileMime) raw = fileMime.data.toString('utf8');
+    }
+    let recipient = fields.recipient || fields.to || '';
+    let sender = fields.sender || fields.from || '';
+    if (!raw) raw = buildRawFromMailgunFields(fields);
+    if (!raw) return fail(res, 400, 'invalid_email', 'No raw MIME message supplied (Mailgun: body-mime field; JSON: raw field) and no parsable body fields (body-plain/body-html).');
     if (!recipient) recipient = headerMailbox(raw, 'To');
     if (!sender) sender = headerMailbox(raw, 'From');
     if (!recipient) return fail(res, 400, 'invalid_email', 'No recipient address found in the message.');
