@@ -571,6 +571,20 @@ function accessLoginPage(req, res) {
 }
 
 // ---- Dashboard static files (served from /) ----
+// Cache-busting untuk aset dashboard di balik CDN (mis. Cloudflare):
+// origin sebelumnya tidak mengirim Cache-Control sama sekali, jadi CDN
+// meng-cache /app.js berjam-jam (default 4 jam) dan redeploy tidak sampai
+// ke browser sampai cache kedaluwarsa — halaman #/tunnels "tidak
+// ditemukan" padahal backend sudah baru. Perbaikan:
+//  - index.html disajikan dengan `Cache-Control: no-cache` (browser/CDN
+//    selalu revalidasi), dan URL aset di dalamnya diberi query versi
+//    ?v=<12 hex pertama sha256 isi file> yang berubah setiap isi file
+//    berubah — URL baru = kunci cache baru di browser maupun CDN.
+//  - /app.js dan /styles.css disajikan dengan `public, max-age=31536000,
+//    immutable`: aman karena URL-nya berversi; file lama tidak pernah
+//    disajikan untuk URL baru.
+// Versi dihitung dari isi file (di-cache per mtime+size, jadi tetap benar
+// bila file berubah tanpa restart proses).
 const DASHBOARD_DIR = path.join(__dirname, '..', '..', 'dashboard');
 const DASHBOARD_FILES = {
   '/': { file: 'index.html', type: 'text/html' },
@@ -578,13 +592,42 @@ const DASHBOARD_FILES = {
   '/app.js': { file: 'app.js', type: 'application/javascript' },
   '/styles.css': { file: 'styles.css', type: 'text/css' },
 };
+const assetVersionCache = new Map(); // file -> {mtimeMs, size, version}
+function assetVersion(file) {
+  try {
+    const filePath = path.join(DASHBOARD_DIR, file);
+    const st = fs.statSync(filePath);
+    const hit = assetVersionCache.get(file);
+    if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) return hit.version;
+    const version = crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex').slice(0, 12);
+    assetVersionCache.set(file, { mtimeMs: st.mtimeMs, size: st.size, version });
+    return version;
+  } catch { return ''; }
+}
+function versionedAssetUrl(file) {
+  const v = assetVersion(file);
+  return v ? file + '?v=' + v : file;
+}
 function serveDashboard(req, res, pathname) {
   const entry = DASHBOARD_FILES[pathname];
   if (!entry || req.method !== 'GET') return false;
   const filePath = path.join(DASHBOARD_DIR, entry.file);
   if (!fs.existsSync(filePath)) return false;
-  const data = fs.readFileSync(filePath);
-  res.writeHead(200, { 'Content-Type': entry.type, 'Content-Length': data.length });
+  let data = fs.readFileSync(filePath);
+  const headers = { 'Content-Type': entry.type, 'Content-Length': data.length };
+  if (entry.file === 'index.html') {
+    // Sisipkan URL aset berversi ke HTML yang disajikan (file di disk tetap
+    // memakai URL polos — versi dihitung dari isi file saat ini).
+    let html = data.toString('utf8');
+    html = html.replace('src="app.js"', 'src="' + versionedAssetUrl('app.js') + '"');
+    html = html.replace('href="styles.css"', 'href="' + versionedAssetUrl('styles.css') + '"');
+    data = Buffer.from(html, 'utf8');
+    headers['Content-Length'] = data.length;
+    headers['Cache-Control'] = 'no-cache';
+  } else {
+    headers['Cache-Control'] = 'public, max-age=31536000, immutable';
+  }
+  res.writeHead(200, headers);
   res.end(data);
   return true;
 }
