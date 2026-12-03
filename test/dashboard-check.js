@@ -68,7 +68,8 @@ function staticChecks() {
   }
   // 1b. Semua link nav punya route; semua route nav punya link.
   const navHrefs = [...INDEX_HTML.matchAll(/href="#\/([a-z0-9-]*)"/g)].map((x) => x[1]);
-  check('link nav di sidebar (' + navHrefs.length + ')', navHrefs.length === 21, navHrefs.join(', '));
+  // 22 sejak halaman Tunnels ditambah (2026-12-03): 21 link lama + #/tunnels di grup Account.
+  check('link nav di sidebar (' + navHrefs.length + ')', navHrefs.length === 22, navHrefs.join(', '));
   for (const h of navHrefs) check('nav #/' + (h || '(overview)') + ' punya route', routes.some((r) => r.hash === h));
   // 1c. Keputusan user: TIDAK ada login Google/OAuth/MFA/lupa kata sandi di dashboard.
   // Catatan: kata "google" saja TIDAK dilarang — dns.google adalah resolver DNS

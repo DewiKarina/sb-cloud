@@ -38,7 +38,7 @@ async function api(path, opts){
   finally { if(timer) clearTimeout(timer); }
   var json = null;
   try { json = await res.json(); } catch(e){ throw new Error('Respons server bukan JSON (HTTP '+res.status+')'); }
-  if(!json.ok){ var m = (json.error&&json.error.message) || ('HTTP '+res.status); throw new Error(m); }
+  if(!json.ok){ var m = (json.error&&json.error.message) || ('HTTP '+res.status); var err = new Error(m); err.code = json.error && json.error.code; err.status = res.status; throw err; }
   return json.data;
 }
 async function apiForm(path, formData){
@@ -399,9 +399,11 @@ async function renderOverview(){
   view.querySelectorAll('[data-test]').forEach(function(b){ b.onclick = async function(){ try { var r = await api('/api/zones/'+b.getAttribute('data-test')+'/test-origin', {method:'POST'}); toast('Origin: '+((r&&r.reachable)?'terjangkau, HTTP '+r.status:'tidak terjangkau')+' — '+Math.round(r.latency_ms||0)+' ms', r&&r.reachable?'success':'error'); } catch(e){ toast(apiErr(e),'error'); } }; });
 }
 function openZoneModal(){
-  var f = openModal('Tambah zona', field('domain','Domain (contoh: example.com)','','text','required placeholder="example.com"') + field('origin_host','Origin host (IP / hostname server asal)','','text','required placeholder="192.0.2.10"') + '<div class="form-row">' + field('origin_port','Origin port','80','number') + selectField('origin_protocol','Origin protocol',['http','https'], 'http') + selectField('ssl_mode','Mode SSL',['Off','Flexible','Full','Full Strict'], 'Full') + '</div>' + '<p class="muted small">Setelah zona dibuat, arahkan record A/CNAME domain Anda di registrar ke IP edge/origin SB Cloud — SB Cloud tidak menyediakan nameserver publik, jadi delegasi NS ke SB Cloud belum bisa.</p>', async function(fd){
+  var form = openModal('Tambah zona', field('domain','Domain (contoh: example.com)','','text','required placeholder="example.com"') + field('origin_host','Origin host (IP / hostname server asal, atau ID tunnel)','','text','required placeholder="192.0.2.10"') + '<div class="form-row">' + '<span id="zonePortWrap">' + field('origin_port','Origin port','80','number') + '</span>' + selectField('origin_protocol','Origin protocol',['http','https','tunnel'], 'http') + selectField('ssl_mode','Mode SSL',['Off','Flexible','Full','Full Strict'], 'Full') + '</div>' + '<p class="muted small" id="zoneTunnelHelp" hidden>Untuk tunnel: isi Origin host dengan ID tunnel (contoh: paas) — traffic diteruskan lewat agen tunnel, bukan lewat host:port. Origin port otomatis 0 dan tidak dipakai.</p>' + '<p class="muted small">Setelah zona dibuat, arahkan record A/CNAME domain Anda di registrar ke IP edge/origin SB Cloud — SB Cloud tidak menyediakan nameserver publik, jadi delegasi NS ke SB Cloud belum bisa.</p>', async function(fd){
     try {
-      var d = await api('/api/zones', {method:'POST', body:{domain:fd.get('domain'), origin_host:fd.get('origin_host'), origin_port:Number(fd.get('origin_port'))||80, origin_protocol:fd.get('origin_protocol'), ssl_mode:fd.get('ssl_mode')}});
+      var proto = fd.get('origin_protocol');
+      var port = proto === 'tunnel' ? 0 : (Number(fd.get('origin_port'))||80);
+      var d = await api('/api/zones', {method:'POST', body:{domain:fd.get('domain'), origin_host:fd.get('origin_host'), origin_port:port, origin_protocol:proto, ssl_mode:fd.get('ssl_mode')}});
       closeModal(); toast('Zona dibuat','success');
       try { await loadZones(); } catch(e){}
       var z = d.zone || d;
@@ -409,6 +411,17 @@ function openZoneModal(){
       render();
     } catch(e){ toast(apiErr(e),'error'); }
   }, 'Buat zona');
+  /* Bila protokol tunnel dipilih: sembunyikan kolom port (nilainya dipaksa
+     0 saat submit) dan tampilkan bantuan bahwa origin_host adalah ID tunnel. */
+  var protoSel = form.querySelector ? form.querySelector('select[name="origin_protocol"]') : null;
+  var portWrap = form.querySelector ? form.querySelector('#zonePortWrap') : null;
+  var helpEl = form.querySelector ? form.querySelector('#zoneTunnelHelp') : null;
+  var syncZoneProtocol = function(){
+    var isTunnel = protoSel && protoSel.value === 'tunnel';
+    if(portWrap && portWrap.style) portWrap.style.display = isTunnel ? 'none' : '';
+    if(helpEl) helpEl.hidden = !isTunnel;
+  };
+  if(protoSel && protoSel.addEventListener){ protoSel.addEventListener('change', syncZoneProtocol); syncZoneProtocol(); }
 }
 
 /* ---- DNS ---- */
@@ -1392,6 +1405,110 @@ async function renderSpectrum(){
   view.querySelectorAll('[data-del]').forEach(function(b){ b.onclick = function(){ confirmAction('Hapus proxy TCP ini?', async function(){ try { await api('/api/spectrum/'+b.getAttribute('data-del'), {method:'DELETE'}); toast('Proxy dihapus','success'); render(); } catch(e){ toast(apiErr(e),'error'); } }); }; });
 }
 
+/* ---- Tunnels ----
+   Manajemen tunnel origin (GET/POST /api/tunnels, rotate, delete).
+   Semua endpoint ini admin-only: akun biasa mendapat 403 dan halaman
+   menampilkan penjelasan, bukan JSON mentah. Token tunnel HANYA tampil
+   sekali — saat dibuat atau di-rotate — di kotak khusus dengan tombol
+   salin; token tidak pernah ditulis ke log dan tidak pernah ditampilkan
+   lagi setelah kotaknya ditutup. */
+function tunnelTableHtml(tunnels){
+  if(!tunnels || !tunnels.length) return '<div class="empty">Belum ada tunnel. Buat tunnel pertama pada form di bawah ini.</div>';
+  return '<table><thead><tr><th>ID</th><th>Status</th><th>Dibuat</th><th>Aksi</th></tr></thead><tbody>' +
+    tunnels.map(function(t){
+      var connected = t.connected === true || t.connected === 1;
+      return '<tr><td><strong>'+esc(t.id)+'</strong></td><td>'+(connected ? '<span class="badge green">Terhubung</span>' : '<span class="badge gray">Tidak terhubung</span>')+'</td><td class="small">'+esc(fmtDate(t.created_at))+'</td>' +
+      '<td><button class="btn btn-secondary btn-sm" data-rotate="'+esc(t.id)+'">Rotate token</button> <button class="btn btn-danger btn-sm" data-del="'+esc(t.id)+'">Hapus</button></td></tr>';
+    }).join('') + '</tbody></table>';
+}
+function tunnelRelayUrl(id){
+  var proto = (typeof location !== 'undefined' && location.protocol === 'https:') ? 'wss:' : 'ws:';
+  var host = (typeof location !== 'undefined' && location.host) ? location.host : '';
+  return proto + '//' + host + '/ws/' + id + '-tunnel';
+}
+function tunnelTokenHtml(id, token, isRotate){
+  return '<div class="card" id="tunnelTokenBox"><h2>Token tunnel "'+esc(id)+'" — hanya tampil sekali</h2>' +
+  '<p class="muted">Salin token ini sekarang dan simpan di tempat aman. Masukkan token sebagai variabel environment saat menjalankan agen (SB_TUNNEL_TOKEN). Token '+(isRotate?'baru':'')+' ini tidak akan ditampilkan lagi, dan tidak pernah ditulis ke log.</p>' +
+  '<pre class="code" id="tunnelTokenText">'+esc(token)+'</pre>' +
+  '<div class="toolbar"><button class="btn" id="tunnelCopyBtn" type="button">Salin token</button><button class="btn btn-secondary" id="tunnelTokenClose" type="button">Sudah disalin, tutup</button></div>' +
+  '<p class="muted small">Relay: <code>'+esc(tunnelRelayUrl(id))+'</code> · jalankan agen dengan SB_TUNNEL_ID='+esc(id)+' dan token ini sebagai SB_TUNNEL_TOKEN. Lalu buat zona dengan origin_protocol "tunnel" dan origin_host "'+esc(id)+'".</p></div>';
+}
+function tunnelErrText(e){
+  if(e && (e.code === 'admin_only' || e.status === 403)) return 'Operasi ini memerlukan akun admin.';
+  return apiErr(e);
+}
+function bindTunnelTokenBox(token){
+  var copyBtn = document.getElementById('tunnelCopyBtn');
+  if(copyBtn) copyBtn.onclick = function(){
+    var textEl = document.getElementById('tunnelTokenText');
+    var text = token || (textEl ? textEl.textContent : '');
+    if(typeof navigator !== 'undefined' && navigator.clipboard && navigator.clipboard.writeText){
+      navigator.clipboard.writeText(text).then(function(){ toast('Token disalin','success'); }, function(){ toast('Gagal menyalin — salin manual dari kotak token','error'); });
+    } else { toast('Salin manual token dari kotak di atas','error'); }
+  };
+  var closeBtn = document.getElementById('tunnelTokenClose');
+  if(closeBtn) closeBtn.onclick = function(){ var box = document.getElementById('tunnelTokenBox'); if(box) box.remove(); };
+}
+async function loadTunnelList(){
+  var box = document.getElementById('tunnelList');
+  try {
+    var d = await api('/api/tunnels');
+    var list = asList(d && d.tunnels !== undefined ? d.tunnels : d);
+    if(box) box.innerHTML = tunnelTableHtml(list);
+    bindTunnelRows();
+  } catch(e){ if(box) box.innerHTML = '<div class="alert error">'+esc(apiErr(e))+'</div>'; }
+}
+function bindTunnelRows(){
+  view.querySelectorAll('[data-rotate]').forEach(function(b){ b.onclick = function(){ rotateTunnel(b.getAttribute('data-rotate')); }; });
+  view.querySelectorAll('[data-del]').forEach(function(b){ b.onclick = function(){ confirmAction('Hapus tunnel "'+b.getAttribute('data-del')+'"? Zona yang menunjuk tunnel ini akan 502 sampai tunnel dibuat ulang.', async function(){ try { await api('/api/tunnels/'+encodeURIComponent(b.getAttribute('data-del')), {method:'DELETE'}); toast('Tunnel dihapus','success'); loadTunnelList(); } catch(e){ toast(tunnelErrText(e),'error'); } }); }; });
+}
+async function rotateTunnel(id){
+  confirmAction('Rotate token tunnel "'+id+'"? Token lama langsung mati dan koneksi agen yang sedang hidup diputus — agen harus di-restart dengan token baru.', async function(){
+    try {
+      var d = await api('/api/tunnels/'+encodeURIComponent(id)+'/rotate', {method:'POST', body:{}});
+      var slot = document.getElementById('tunnelTokenSlot');
+      if(slot){ slot.innerHTML = tunnelTokenHtml(id, d.token, true); bindTunnelTokenBox(d.token); }
+      toast('Token baru dibuat — salin sekarang','success');
+      loadTunnelList();
+    } catch(e){ toast(tunnelErrText(e),'error'); }
+  });
+}
+async function renderTunnels(){
+  setTitle('Tunnels');
+  if(!requireAuth()) return;
+  showLoading();
+  var tunnels = null, loadErr = '', isAdminOnly = false;
+  try {
+    var d = await api('/api/tunnels');
+    tunnels = asList(d && d.tunnels !== undefined ? d.tunnels : d);
+  } catch(e){ loadErr = apiErr(e); isAdminOnly = e.code === 'admin_only' || e.status === 403; }
+  if(isAdminOnly){
+    view.innerHTML = '<div class="card"><h2>Tunnels</h2><div class="alert info">Mengelola tunnel memerlukan akun admin. Akun yang sedang masuk'+(currentUser && currentUser.email ? ' ('+esc(currentUser.email)+')' : '')+' bukan admin, jadi daftar tunnel tidak bisa ditampilkan. Minta admin SB Cloud untuk membuat tunnel, atau masuk dengan akun admin.</div><p class="muted small">Tunnel adalah origin bagi zona dengan origin_protocol "tunnel": agen di VM menghubungi relay SB Cloud lewat WebSocket dan menjadi origin zona yang menunjuk tunnel itu.</p></div>';
+    return;
+  }
+  if(loadErr){ showError('Gagal memuat tunnel: '+loadErr); return; }
+  view.innerHTML =
+    '<div class="card"><h2>Tunnels</h2><p class="muted">Tunnel adalah origin bagi zona dengan origin_protocol "tunnel". Agen di VM menghubungi relay ini lewat WebSocket (satu koneksi aktif per ID tunnel) dan menjadi origin zona yang menunjuknya. Satu tunnel bisa dipakai banyak zona selama origin_host zona sama dengan ID tunnel.</p>' +
+    '<div class="toolbar"><button class="btn btn-secondary" id="tunnelRefresh">Muat ulang status</button></div>' +
+    '<div id="tunnelList">'+tunnelTableHtml(tunnels)+'</div></div>' +
+    '<div class="card"><h2>Buat tunnel</h2><form id="tunnelForm"><label>ID tunnel<input name="id" required placeholder="paas" pattern="[A-Za-z0-9][A-Za-z0-9_-]{0,63}" title="1–64 karakter: huruf, angka, dash, underscore"></label><p class="muted small">ID dipakai sebagai origin_host zona tunnel dan sebagai bagian dari URL relay: /ws/&lt;id&gt;-tunnel.</p><button class="btn" type="submit">Buat tunnel</button></form></div>' +
+    '<div id="tunnelTokenSlot"></div>';
+  bindTunnelRows();
+  document.getElementById('tunnelRefresh').onclick = loadTunnelList;
+  document.getElementById('tunnelForm').addEventListener('submit', async function(e){
+    e.preventDefault();
+    var id = String(new FormData(e.target).get('id')||'').trim();
+    if(!id){ toast('Isi ID tunnel dulu','error'); return; }
+    try {
+      var r = await api('/api/tunnels', {method:'POST', body:{id:id}});
+      var slot = document.getElementById('tunnelTokenSlot');
+      if(slot){ slot.innerHTML = tunnelTokenHtml(id, r.token, false); bindTunnelTokenBox(r.token); }
+      toast('Tunnel dibuat — salin tokennya sekarang','success');
+      loadTunnelList();
+    } catch(err){ toast(tunnelErrText(err),'error'); }
+  });
+}
+
 /* ---- Router ---- */
 var ROUTES = {
   '': renderOverview, 'login': renderLogin, 'signup': renderSignup, 'dns': renderDNS,
@@ -1399,7 +1516,7 @@ var ROUTES = {
   'analytics': renderAnalytics, 'workers': renderWorkers, 'pages': renderPages, 'storage': renderStorage,
   'data': renderData, 'queues': renderQueues, 'lb': renderLB, 'access': renderAccess,
   'email': renderEmail, 'settings': renderSettings, 'edges': renderEdges, 'routing': renderRouting,
-  'domains': renderDomains, 'waiting-room': renderWaitingRoom, 'spectrum': renderSpectrum
+  'domains': renderDomains, 'waiting-room': renderWaitingRoom, 'spectrum': renderSpectrum, 'tunnels': renderTunnels
 };
 async function render(){
   document.getElementById('sidebar').classList.remove('open');
