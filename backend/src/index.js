@@ -17,6 +17,7 @@ const { startInboundSmtp } = require('./lib/inbound-smtp');
 const features = require('./routes/features').helpers;
 const { runWorker } = require('./lib/worker-runtime');
 const { handleWsUpgrade } = require('./routes/do');
+const tunnels = require('./routes/tunnels');
 const pagesHelpers = require('./routes/pages').helpers;
 const { verifyPresign } = require('./routes/storage').helpers;
 const { setSecurityHeaders, applyCors, stripSecurityHeaders } = require('./lib/security-headers');
@@ -27,6 +28,7 @@ const PORT = parseInt(process.env.PORT || '3000', 10);
 const router = new Router();
 require('./routes/auth')(router);
 require('./routes/zones')(router);
+require('./routes/tunnels')(router);
 require('./routes/security')(router);
 require('./routes/analytics')(router);
 require('./routes/workers')(router);
@@ -365,7 +367,10 @@ async function handleProxy(req, res, zone, proxyPath) {
 
   // Cache lookup (GET only, by extension, unless bypassed)
   const cacheableExt = isCacheableExtension(pathname);
-  const canCache = !cacheBypass && cacheLevel !== 'bypass' && cacheableExt;
+  // Tunnel origins are never cached: the control behind the tunnel is
+  // dynamic (dashboard + API), and a cached tunnel response could go
+  // stale after a PaaS redeploy with no purge on that side.
+  const canCache = !cacheBypass && cacheLevel !== 'bypass' && cacheableExt && zone.origin_protocol !== 'tunnel';
   if (req.method === 'GET' && canCache) {
     const hit = cacheLib.get('GET', host, pathname + query);
     if (hit) {
@@ -401,16 +406,33 @@ async function handleProxy(req, res, zone, proxyPath) {
   let lastError = null;
   let usedOrigin = null;
   let originStarted = 0;
-  for (const origin of candidates) {
-    fwdHeaders['Host'] = origin.host + (origin.port && ![80, 443].includes(origin.port) ? ':' + origin.port : '');
+  if (zone.origin_protocol === 'tunnel') {
+    // Tunnel origin: the request is forwarded over the agent's WebSocket
+    // instead of a direct TCP connection to a host:port. Pools do not
+    // apply to tunnel zones (the tunnel id is the origin). The zone's
+    // public hostname is forwarded as Host so the control behind the
+    // tunnel sees it (for /p/ proxy paths the incoming Host is the
+    // SB Cloud host itself, which would be meaningless to the origin).
+    fwdHeaders['Host'] = zone.domain;
+    originStarted = Date.now();
     try {
-      originStarted = Date.now();
-      originRes = await fetchOrigin({ protocol: sslMode === 'Flexible' ? 'http' : origin.protocol, host: origin.host, port: origin.port, path: pathname + query, method: req.method, headers: fwdHeaders, body, sslMode, timeoutMs: 15000 });
-      usedOrigin = origin;
-      break;
+      originRes = await tunnels.tunnelRequest(zone.origin_host, { method: req.method, path: pathname + query, headers: fwdHeaders, body, timeoutMs: 15000 });
+      usedOrigin = { protocol: 'tunnel', host: zone.origin_host, port: 0 };
     } catch (e) {
-      if (e.code === 'SSL_526') { lastError = e; break; } // cert failure is not a failover case
-      lastError = e; // connection error: try the next candidate
+      lastError = e;
+    }
+  } else {
+    for (const origin of candidates) {
+      fwdHeaders['Host'] = origin.host + (origin.port && ![80, 443].includes(origin.port) ? ':' + origin.port : '');
+      try {
+        originStarted = Date.now();
+        originRes = await fetchOrigin({ protocol: sslMode === 'Flexible' ? 'http' : origin.protocol, host: origin.host, port: origin.port, path: pathname + query, method: req.method, headers: fwdHeaders, body, sslMode, timeoutMs: 15000 });
+        usedOrigin = origin;
+        break;
+      } catch (e) {
+        if (e.code === 'SSL_526') { lastError = e; break; } // cert failure is not a failover case
+        lastError = e; // connection error: try the next candidate
+      }
     }
   }
   if (usedOrigin) {
@@ -424,6 +446,21 @@ async function handleProxy(req, res, zone, proxyPath) {
     if (e.code === 'SSL_526') {
       finish(526, 0, ruleAction, 'DYNAMIC');
       return sendBlock(res, 526, 'Invalid SSL certificate at origin (Full Strict mode). The origin certificate could not be validated.');
+    }
+    if (e.code === 'tunnel_timeout') {
+      console.error('[tunnel] tunnel_timeout zone=' + zone.domain);
+      finish(504, 0, ruleAction, 'DYNAMIC');
+      return sendBlock(res, 504, 'Gateway timeout: the tunnel agent is connected but the origin did not answer within 15 seconds.');
+    }
+    if (e.code === 'tunnel_unavailable' || e.code === 'tunnel_closed') {
+      console.error('[tunnel] ' + e.code + ' zone=' + zone.domain);
+      finish(502, 0, ruleAction, 'DYNAMIC');
+      return sendBlock(res, 502, 'Bad gateway: the tunnel agent for this zone is not connected.');
+    }
+    if (e.code === 'tunnel_overloaded') {
+      console.error('[tunnel] tunnel_overloaded zone=' + zone.domain);
+      finish(503, 0, ruleAction, 'DYNAMIC');
+      return sendBlock(res, 503, 'Service unavailable: too many requests in flight on this tunnel (max 100). Try again shortly.');
     }
     finish(502, 0, ruleAction, 'DYNAMIC');
     return sendBlock(res, 502, 'Bad gateway: origin could not be reached (' + e.message + ').');
@@ -571,6 +608,23 @@ const server = http.createServer(async (req, res) => {
       return res.end();
     }
 
+    // Tunnel zones own their hostname completely: when the Host matches a
+    // tunnel zone, the request is proxied through the tunnel BEFORE any
+    // SB Cloud built-in handler runs. Without this, /health would answer
+    // SB Cloud's own health and /api/* would hit SB Cloud's API router
+    // instead of the PaaS control behind the tunnel (the PaaS dashboard
+    // and its /api/auth/status live behind the tunnel, and the tunnel
+    // spec requires GET /health on the zone host to answer the PaaS
+    // health JSON). Non-tunnel zones keep the existing precedence
+    // (dashboard/API first). The ACME challenge path stays with SB
+    // Cloud: a tunnel zone's own certificate still validates here.
+    if (!pathname.startsWith('/.well-known/acme-challenge/')) {
+      const tunnelZone = findZoneByHost(host);
+      if (tunnelZone && tunnelZone.origin_protocol === 'tunnel') {
+        return handleProxy(req, res, tunnelZone, null);
+      }
+    }
+
     if (pathname === '/health' || pathname === '/api/health') {
       return ok(res, { ok: true, service: 'sb-cloud', version: '0.1.0' });
     }
@@ -675,6 +729,15 @@ server.on('upgrade', (req, socket, head) => {
     // throw here used to crash the server on the first DO room connect).
     try { handleWsUpgrade(req, socket, head); } catch (e) {
       console.error('[server] ws upgrade error', e && e.message ? e.message : String(e));
+      try { socket.destroy(); } catch {}
+    }
+    return;
+  }
+  if (/^\/ws\/[A-Za-z0-9][A-Za-z0-9_-]*-tunnel(?:[/?]|$)/.test(req.url)) {
+    // Tunnel agent relay: the agent dials in and authenticates with its
+    // per-tunnel token (first WS message, never in the URL).
+    try { tunnels.handleTunnelWsUpgrade(req, socket, head); } catch (e) {
+      console.error('[server] tunnel ws upgrade error', e && e.message ? e.message : String(e));
       try { socket.destroy(); } catch {}
     }
     return;

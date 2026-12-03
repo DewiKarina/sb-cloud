@@ -70,7 +70,13 @@ export SMTP_DKIM_PRIVATE_KEY="$(cat /tmp/sbcloud-dkim-test.key)" SMTP_DKIM_DOMAI
 export EMAIL_INBOUND_PORT="$INBOUND_PORT_TEST"
 export LOGIN_MAX_ATTEMPTS=5 LOGIN_MAX_ATTEMPTS_IP=20 LOGIN_LOCKOUT_SECONDS=5 LOGIN_LOCKOUT_WINDOW_SECONDS=900
 node backend/src/index.js >/tmp/sbcloud.log 2>&1 & echo $! > /tmp/sbcloud.pid
-sleep 1.5
+# Tunggu backend siap (bukan sleep tetap): boot di bawah beban — genrsa +
+# 4 proses latar baru dinyalakan bersamaan — bisa melewati 1,5 dtk, dan
+# bila /health pertama gagal seluruh suite berantai gagal (tanpa token/zona).
+for _i in $(seq 1 300); do
+  curl -fsS -m 2 "$BASE/health" >/dev/null 2>&1 && break
+  sleep 0.1
+done
 
 # 1. health
 H=$(curl -s "$BASE/health"); need "health ok" "$H" '"ok":true'
@@ -653,6 +659,26 @@ if [ -n "$DASH_PASS" ] && [ -n "$DASH_FAIL" ]; then
   echo "$DASH_OUT" | grep "^FAIL" | head -20 || true
 else
   report "dashboard suite ran and reported a summary" 1
+fi
+
+# 36. Tunnel origin (PaaS): harness test/tunnel.js menjalankan backend
+#     tesnya sendiri (port 3102, DB sementara) + control palsu, jadi tidak
+#     memakai backend e2e di atas. Skenario: REST /api/tunnels (401/403/
+#     400/409/201), validasi zona tunnel (origin_port 0, jebakan
+#     parseInt(0)||80, PUT), 502 tanpa agen, auth token salah/benar,
+#     200 lewat host + /p/, body biner + header kustom + Set-Cookie,
+#     test-origin, 504 saat control diam, agen kedua menggantikan,
+#     batas 100 in-flight (-> 503), rotate, delete, token tidak ke log.
+TUNNEL_COUNTS=/tmp/sbcloud-tunnel-counts
+rm -f "$TUNNEL_COUNTS"
+TUNNEL_COUNTS="$TUNNEL_COUNTS" node test/tunnel.js > /tmp/sbcloud-tunnel.out 2>&1 || true
+if [ -f "$TUNNEL_COUNTS" ]; then
+  read TUN_PASS TUN_FAIL < "$TUNNEL_COUNTS"
+  PASS=$((PASS + TUN_PASS)); FAIL=$((FAIL + TUN_FAIL))
+  echo "tunnel suite: $TUN_PASS passed, $TUN_FAIL failed (rincian: /tmp/sbcloud-tunnel.out)"
+  grep "^FAIL" /tmp/sbcloud-tunnel.out | head -20 || true
+else
+  report "tunnel suite ran and wrote counts" 1
 fi
 
 # cleanup

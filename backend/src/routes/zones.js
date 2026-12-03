@@ -2,6 +2,7 @@
 const { db, uid, now } = require('../lib/db');
 const { ok, fail, readJson, isValidIPv4, isValidIPv6, matchPattern } = require('../lib/util');
 const { fetchOrigin } = require('../lib/origin');
+const { getTunnelStatus, tunnelRequest } = require('./tunnels');
 const cacheLib = require('../lib/cache');
 const { ownerWhere } = require('../lib/ownership');
 
@@ -70,10 +71,21 @@ module.exports = (router) => {
     if (!domain || !/^[a-z0-9.-]+\.[a-z]{2,}$/i.test(domain)) return fail(res, 400, 'invalid_domain', 'A valid domain is required.');
     if (domain.length > 253) return fail(res, 400, 'invalid_domain', 'Domain must be at most 253 characters.');
     if (!origin_host || typeof origin_host !== 'string' || origin_host.length > 253) return fail(res, 400, 'invalid_origin', 'origin_host is required (max 253 characters).');
-    const port = parseInt(origin_port, 10) || 80;
-    if (port < 1 || port > 65535) return fail(res, 400, 'invalid_origin', 'origin_port must be between 1 and 65535.');
     if (!SSL_MODES.includes(ssl_mode)) return fail(res, 400, 'invalid_ssl_mode', 'ssl_mode must be one of: ' + SSL_MODES.join(', ') + '.');
-    if (!['http', 'https'].includes(origin_protocol)) return fail(res, 400, 'invalid_origin_protocol', 'origin_protocol must be http or https.');
+    if (!['http', 'https', 'tunnel'].includes(origin_protocol)) return fail(res, 400, 'invalid_origin_protocol', 'origin_protocol must be http, https or tunnel.');
+    // Tunnel origin: origin_host is the tunnel id (not a DNS name) and
+    // origin_port is always 0 (unused — the agent dials in). The
+    // parseInt(0) || 80 trap used to turn a tunnel port 0 into port 80;
+    // tunnel is handled before any port parsing.
+    let port;
+    if (origin_protocol === 'tunnel') {
+      if (!/^[a-z0-9][a-z0-9_-]{0,63}$/i.test(origin_host)) return fail(res, 400, 'invalid_origin', 'for tunnel origins, origin_host must be a tunnel id (1-64 chars, letters, digits, dash, underscore).');
+      port = 0;
+    } else {
+      port = parseInt(origin_port, 10);
+      if (Number.isNaN(port)) port = 80;
+      if (port < 1 || port > 65535) return fail(res, 400, 'invalid_origin', 'origin_port must be between 1 and 65535.');
+    }
     const plan = db.prepare('SELECT * FROM plans WHERE id=?').get(plan_id);
     if (!plan) return fail(res, 400, 'invalid_plan', 'Unknown plan. Use free, pro, or business.');
     const id = uid();
@@ -94,12 +106,36 @@ module.exports = (router) => {
     const fields = ['origin_host', 'origin_port', 'origin_protocol', 'ssl_mode', 'status', 'plan_id', 'bot_fight', 'under_attack'];
     const updates = [];
     const values = [];
+    // The protocol the zone ends up with decides what a port 0 means:
+    // valid only for tunnel origins, never for http/https.
+    const endProtocol = body.origin_protocol !== undefined ? body.origin_protocol : z.origin_protocol;
     for (const f of fields) {
       if (body[f] === undefined) continue;
       if (f === 'ssl_mode' && !SSL_MODES.includes(body[f])) return fail(res, 400, 'invalid_ssl_mode', 'ssl_mode must be one of: ' + SSL_MODES.join(', ') + '.');
       if (f === 'plan_id' && !db.prepare('SELECT 1 FROM plans WHERE id=?').get(body[f])) return fail(res, 400, 'invalid_plan', 'Unknown plan.');
+      if (f === 'origin_protocol' && !['http', 'https', 'tunnel'].includes(body[f])) return fail(res, 400, 'invalid_origin_protocol', 'origin_protocol must be http, https or tunnel.');
+      if (f === 'origin_host' && endProtocol === 'tunnel' && !/^[a-z0-9][a-z0-9_-]{0,63}$/i.test(body[f])) return fail(res, 400, 'invalid_origin', 'for tunnel origins, origin_host must be a tunnel id (1-64 chars, letters, digits, dash, underscore).');
+      if (f === 'origin_port') {
+        const p = parseInt(body[f], 10);
+        if (Number.isNaN(p)) return fail(res, 400, 'invalid_origin', 'origin_port must be a number.');
+        if (p === 0 && endProtocol !== 'tunnel') return fail(res, 400, 'invalid_origin', 'origin_port 0 is only valid for tunnel origins.');
+        if (p < 0 || p > 65535) return fail(res, 400, 'invalid_origin', 'origin_port must be between 0 and 65535.');
+        updates.push(f + '=?');
+        values.push(p);
+        continue;
+      }
       updates.push(f + '=?');
       values.push(f === 'bot_fight' || f === 'under_attack' ? (body[f] ? 1 : 0) : body[f]);
+    }
+    // Switching to tunnel without an explicit port forces origin_port 0;
+    // switching away from tunnel keeps a stale port 0 only if the caller
+    // said so — otherwise restore the default 80.
+    if (body.origin_protocol === 'tunnel' && body.origin_port === undefined) {
+      updates.push('origin_port=?');
+      values.push(0);
+    } else if (body.origin_protocol && body.origin_protocol !== 'tunnel' && body.origin_port === undefined && z.origin_port === 0) {
+      updates.push('origin_port=?');
+      values.push(80);
     }
     if (updates.length) db.prepare('UPDATE zones SET ' + updates.join(',') + ' WHERE id=?').run(...values, z.id);
     return ok(res, { zone: zoneOut(db.prepare('SELECT * FROM zones WHERE id=?').get(z.id)) });
@@ -118,6 +154,19 @@ module.exports = (router) => {
   router.add('POST', '/api/zones/:id/test-origin', async ({ res, params, user }) => {
     const z = getZone(res, params.id, user); if (!z) return;
     const start = Date.now();
+    if (z.origin_protocol === 'tunnel') {
+      // A tunnel zone has no TCP origin to dial: the check is answered
+      // from the tunnel registry, with a real GET / through the tunnel
+      // when an agent is connected (proves the agent + control answer).
+      const st = getTunnelStatus(z.origin_host);
+      if (!st.exists) return ok(res, { reachable: false, status: null, latency_ms: Date.now() - start, error: 'tunnel not found: ' + z.origin_host });
+      try {
+        const r = await tunnelRequest(z.origin_host, { method: 'GET', path: '/', headers: { Host: z.domain }, body: null, timeoutMs: 10000 });
+        return ok(res, { reachable: true, status: r.status, latency_ms: Date.now() - start, bytes: r.body.length });
+      } catch (e) {
+        return ok(res, { reachable: false, status: null, latency_ms: Date.now() - start, error: e.message, code: e.code || 'tunnel_error' });
+      }
+    }
     try {
       const r = await fetchOrigin({ protocol: z.origin_protocol, host: z.origin_host, port: z.origin_port, path: '/', method: 'GET', headers: { Host: z.domain }, sslMode: z.ssl_mode, timeoutMs: 10000 });
       return ok(res, { reachable: true, status: r.status, latency_ms: Date.now() - start, bytes: r.body.length });

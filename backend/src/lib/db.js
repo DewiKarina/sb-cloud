@@ -242,6 +242,15 @@ CREATE TABLE IF NOT EXISTS email_forwards (
   destination TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'forwarded',
   error TEXT, ts INTEGER NOT NULL
 );
+-- Tunnel origins (PaaS): one row per tunnel id. Only the SHA-256 hash of
+-- the agent token is stored — the token itself is returned exactly once by
+-- POST /api/tunnels (or rotate) and never stored or logged. The live
+-- connection itself is NOT in the DB; it lives in the in-memory registry
+-- in routes/tunnels.js (one process, one replica by design).
+CREATE TABLE IF NOT EXISTS tunnels (
+  id TEXT PRIMARY KEY, token_hash TEXT NOT NULL,
+  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+);
 `);
 
 // Migrations for existing databases: bot_score + edge_id on request_logs.
